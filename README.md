@@ -6,8 +6,7 @@
 	3.	Set a name and choose an expiration (recommended: 90 days)  
 	4.	Under Scopes, enable at least: repo (full access to private repositories)  
 	5.	Click Generate token and copy it immediately (you will NOT see it again)  
-	6.	Save the token inside the an2dl.env file and in Kaggle Secrets  
-	7. 	Encode your variables and keys as you see in the notebook
+	6.	Save the token inside the notebook after you have encoded it with first cells
 
 # Colab — first setup
 	1.	In VS Code, open Extensions  
