@@ -7,6 +7,7 @@
 	4.	Under Scopes, enable at least: repo (full access to private repositories)  
 	5.	Click Generate token and copy it immediately (you will NOT see it again)  
 	6.	Save the token inside the an2dl.env file and in Kaggle Secrets  
+	7. 	Encode your variables and keys as you see in the notebook
 
 # Colab — first setup
 	1.	In VS Code, open Extensions  
@@ -15,17 +16,11 @@
 	4.	In the notebook, click the kernel name (top-right) → Select Another Kernel  
 	5.	Choose “Connect to Google Colab…”  
 	6.	Follow Google login instructions  
-	7.	Return to VS Code and select a Colab runtime (CPU/GPU/TPU)  
-	8.	On Google Drive, create a folder named secrets  
-	9.	Inside it, create the file an2dl.env as shown in the example in the repository  
+	7.	Return to VS Code and select a Colab runtime (CPU/GPU/TPU)    
 
 # Colab — daily usage  
 	1.	Open the most recent notebook in VS Code  
 	2.	Click the kernel name (top-right) → select the Colab kernel  
-  
-# Kaggle — first setup  
-	1.	Open any Kaggle notebook and select Add-ons in the top toolbar  
-	2.	Add all secrets listed in the example an2dl.env file in the repository  
   
 # Kaggle — daily usage  
 	1.	Go to Kaggle and import the latest notebook  
