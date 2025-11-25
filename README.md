@@ -8,6 +8,12 @@
 	5.	Click Generate token and copy it immediately (you will NOT see it again)  
 	6.	Save the token inside the notebook after you have encoded it with first cells
 
+# Kaggle API key generation  
+	1.	Go to Kaggle Settings
+	2.	Click Create Legacy API Key (NOT API tokens)
+	5.	Copy it immediately (you will NOT see it again)  
+	6.	Save the token inside the notebook after you have encoded it with first cells 
+
 # Colab — first setup
 	1.	In VS Code, open Extensions  
 	2.	Search for “Colab”  
