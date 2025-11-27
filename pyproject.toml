@@ -1,12 +1,18 @@
 [project]
 name = "an2dl-i-fantastici-4-part-2"
 version = "0.1.0"
-description = "Add your description here"
+description = "Your package description"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.8"
 dependencies = [
-    "cryptography>=46.0.3",
-    "jupyter>=1.1.1",
-    "kaggle>=1.8.2",
-    "pandas>=2.3.3",
+    # list your dependencies here
 ]
+
+[build-system]
+requires = ["setuptools>=61.0.0"]
+build-backend = "setuptools.build_meta"
+
+# --- Add this section for setuptools to find the package ---
+[tool.setuptools.packages.find]
+where = ["."]  # Search in the current directory (project root)
+# include = ["*"] # Optional: Can be used to list which packages to include
