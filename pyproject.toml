@@ -1,5 +1,5 @@
 [project]
-name = "an2dl-i-fantastici-4-part-2"
+name = "my_lib"
 version = "0.1.0"
 description = "Your package description"
 readme = "README.md"
