@@ -4,6 +4,9 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import transforms
 
+# For stratified split
+from sklearn.model_selection import StratifiedShuffleSplit
+
 # Transformation to apply to the train and val/test set
 
 
@@ -38,19 +41,34 @@ data_transforms = {
     ),
 }
 
+from torchvision.datasets import ImageFolder
 
-def make_torch_ds():
+def make_torch_ds(path, split="train"):
     """
     Given the path of the data this function returns a torch dataset of the set
     """
-    pass
+    transform = data_transforms[split]
+    dataset = ImageFolder(root=path, transform=transform)
+    return dataset
 
-
-def make_split():
+def make_split(train_ds, val_pct):
     """
     Split data into train and val set
     """
-    pass
+    # Extract targets/labels from the dataset
+    if hasattr(train_ds, 'targets'):
+        targets = train_ds.targets
+    elif hasattr(train_ds, 'labels'):
+        targets = train_ds.labels
+    else:
+        raise AttributeError("Dataset must have 'targets' or 'labels' attribute for stratified split.")
+
+    indices = list(range(len(train_ds)))
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_pct, random_state=42)
+    train_idx, val_idx = next(sss.split(indices, targets))
+    train_subset = torch.utils.data.Subset(train_ds, train_idx)
+    val_subset = torch.utils.data.Subset(train_ds, val_idx)
+    return train_subset, val_subset
 
 
 def make_loader(ds, batch_size, shuffle, drop_last):
