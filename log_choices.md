@@ -7,7 +7,12 @@ We need to choice what to do with the seed of random number generators
 - Hybrid approach: Fixed seed for the inital search and variable seed when fine tuning
 
 
+# Train / Test / Val split
+I think it's best to not create a test set. Use all data on train and val without wasting data on test
 
 
-# Class activation mapsù
+
+# Things to try
+
+## Class activation maps
 They seems really usefull we should implement it
