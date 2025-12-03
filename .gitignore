@@ -3,5 +3,5 @@ AN2DL-I-Fantastici-4-Part-2
 # VSCode settings
 .vscode/
 my_lib.egg-info/
-test_data/*
+data/*
 *.pyc
