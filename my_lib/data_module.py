@@ -43,12 +43,11 @@ data_transforms = {
 
 from torchvision.datasets import ImageFolder
 
-def make_torch_ds(path, split="train"):
+def make_torch_ds(path):
     """
     Given the path of the data this function returns a torch dataset of the set
     """
-    transform = data_transforms[split]
-    dataset = ImageFolder(root=path, transform=transform)
+    dataset = ImageFolder(root=path)
     return dataset
 
 def make_split(train_ds, val_pct):
