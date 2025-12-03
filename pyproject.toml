@@ -5,14 +5,16 @@ description = "Your package description"
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = [
+    "cryptography>=46.0.3",
     "ipykernel>=6.29.5",
-    "jax[cuda13]>=0.4.13",
     "kaggle>=1.7.4.5",
     "matplotlib>=3.7.5",
     "numpy>=1.24.4",
     "pandas>=2.0.3",
     "pillow>=10.4.0",
     "pip>=25.0.1",
+    "torch>=2.5.1",
+    "torchvision>=0.20.1",
 ]
 
 [build-system]
