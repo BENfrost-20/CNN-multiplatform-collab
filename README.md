@@ -39,3 +39,4 @@
 	9.	Choose Existing Jupyter Server…
 	10.	Paste the URL
 	11.	Confirm
+
