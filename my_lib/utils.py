@@ -1,11 +1,14 @@
 # File dedicated to sparious utils functions
 
 
+import base64
+import hashlib
 import os
 import random
 
 import numpy as np
 import torch
+from cryptography.fernet import Fernet
 
 
 def set_global_seed(seed: int):
@@ -69,3 +72,12 @@ def log_metrics_to_tensorboard(
                         writer.add_histogram(
                             f"{name}/gradients", param.grad.data, epoch
                         )
+
+
+def encode(secret_value, pin):
+    # derive key from PIN
+    key = base64.urlsafe_b64encode(hashlib.sha256(pin.encode()).digest())
+    f = Fernet(key)
+
+    ciphertext = f.encrypt(secret_value.encode())
+    print(ciphertext.decode())
