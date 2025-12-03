@@ -4,9 +4,6 @@ import pandas as pd
 def hello():
     print("hello")
 
-import os
-import pandas as pd
-
 # Function to create a DataFrame from image files in a directory
 # Each subfolder in train_path is a class label
 def create_dataframe(path):
