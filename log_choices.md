@@ -44,10 +44,10 @@ Gradients,Medium (Bias),Augment. Use heavy brightness/contrast and histogram equ
 - [ ] Find the mirrored imgs and but them in a list
 
 # Automated fixes:
-- [ ] Find the shrek and put them in a list
 - [x] Black padding / gradients -> FIXED with smart_crop_black_borders
+- [x] Extract green blob from an img
 - [ ] Automaticly add green blobs
-- [ ] 
+- [ ] Find the shrek and scrape them from the dataset
 
 
 

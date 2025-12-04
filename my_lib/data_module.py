@@ -2,7 +2,6 @@ import json
 import math
 import os
 import shutil
-from glob import glob
 
 import cv2
 import numpy as np
@@ -159,85 +158,6 @@ def tuner(image_path):
     print(f"upper_white = np.array([{h_h}, {h_s}, {h_v}])")
 
 
-def catalog_affected_images(input_dir, output_base="data/caccole", min_area=500):
-    """
-    Scans input_dir for images containing green blobs.
-    Saves affected images to data/caccole/imgs.
-    Saves a JSON dict to data/caccole/affected_log.json.
-
-    min_area: Minimum size (in pixels) of the blob to count as a detection.
-    """
-
-    # 1. Setup Directories
-    imgs_output_dir = os.path.join(output_base, "imgs")
-    os.makedirs(imgs_output_dir, exist_ok=True)
-
-    # Supported extensions
-    exts = ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
-    files = []
-    for ext in exts:
-        files.extend(glob(os.path.join(input_dir, ext)))
-
-    affected_dict = {}
-
-    print(f"Scanning {len(files)} images...")
-
-    for filepath in files:
-        filename = os.path.basename(filepath)
-        img = cv2.imread(filepath)
-
-        if img is None:
-            continue
-
-        # 2. "Modified Extract" Logic (Detection)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-
-        # Standard Shrek Green Range
-        lower_green = np.array([35, 50, 50])
-        upper_green = np.array([90, 255, 255])
-        mask = cv2.inRange(hsv, lower_green, upper_green)
-
-        # Clean noise
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-
-        # 3. Check for Blob Presence
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        is_affected = False
-        max_area = 0
-
-        for c in contours:
-            area = cv2.contourArea(c)
-            if area > min_area:
-                is_affected = True
-                max_area = max(max_area, area)
-
-        # 4. Action if Affected
-        if is_affected:
-            # Copy original image to the separate folder
-            dst_path = os.path.join(imgs_output_dir, filename)
-            shutil.copy2(filepath, dst_path)
-
-            # Add to dictionary (storing the size of the blob is useful for sorting later)
-            affected_dict[filename] = {
-                "status": "affected",
-                "blob_area": max_area,
-                "original_path": filepath,
-            }
-            print(f"[FOUND] {filename} (Blob size: {max_area})")
-
-    # 5. Save Dictionary to JSON
-    json_path = os.path.join(output_base, "affected_imgs.json")
-    with open(json_path, "w") as f:
-        json.dump(affected_dict, f, indent=4)
-
-    print("\n--- Process Complete ---")
-    print(f"Total Affected Images: {len(affected_dict)}")
-    print(f"Images copied to: {imgs_output_dir}")
-    print(f"Log saved to: {json_path}")
-
-
 def save_image_grid(image_paths, output_path, grid_size=5, thumb_size=300):
     """
     Takes a list of image paths, reads them, resizes them,
@@ -277,17 +197,21 @@ def save_image_grid(image_paths, output_path, grid_size=5, thumb_size=300):
     print(f"Saved grid: {output_path}")
 
 
-def split_and_grid_visualize(input_dir, output_root="data/splitted_imgs"):
-    # 1. Setup Lists to hold paths
+def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
+    # 1. Setup Data Structures
+    # We store just filenames for the JSON, and full paths for processing
     categories = {"clean_imgs": [], "shreks": [], "blobs": []}
 
-    # Setup output directories
+    # This dict will hold just the filenames for the JSON export
+    json_report = {"clean_imgs": [], "shreks": [], "blobs": []}
+
+    # Create directories
     for cat in categories:
         os.makedirs(os.path.join(output_root, cat), exist_ok=True)
 
     print(f"Scanning {input_dir}...")
 
-    # 2. SCAN & CLASSIFY
+    # Ignore binary masks
     files = [
         f
         for f in os.listdir(input_dir)
@@ -305,61 +229,77 @@ def split_and_grid_visualize(input_dir, output_root="data/splitted_imgs"):
         total_pixels = h * w
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
 
-        # --- DETECTION LOGIC ---
-        # Mask 1: Neon (Caccole)
+        # --- MASKS (THE PROVEN FORMULA) ---
+
+        # 1. Neon Blob (Strict)
         lower_neon = np.array([35, 100, 100])
         upper_neon = np.array([90, 255, 255])
         mask_neon = cv2.inRange(hsv, lower_neon, upper_neon)
 
-        # Mask 2: Swamp (Shreks)
+        # 2. Swamp Shrek (Green)
         lower_swamp = np.array([25, 30, 20])
         upper_swamp = np.array([100, 255, 255])
         mask_swamp = cv2.inRange(hsv, lower_swamp, upper_swamp)
 
+        # 3. Sunset Shrek (Mustard/Orange)
+        lower_sunset = np.array([15, 50, 50])
+        upper_sunset = np.array([35, 255, 255])
+        mask_sunset = cv2.inRange(hsv, lower_sunset, upper_sunset)
+
+        # --- RATIOS ---
         neon_ratio = cv2.countNonZero(mask_neon) / total_pixels
         swamp_ratio = cv2.countNonZero(mask_swamp) / total_pixels
+        sunset_ratio = cv2.countNonZero(mask_sunset) / total_pixels
 
-        # --- SORTING ---
+        # --- CLASSIFICATION ---
         target_cat = "clean_imgs"
 
         if neon_ratio > 0.005:
             target_cat = "blobs"
-        elif swamp_ratio > 0.01:  # > 10% coverage
+        elif swamp_ratio > 0.01:
+            target_cat = "shreks"
+        elif sunset_ratio > 0.01:
             target_cat = "shreks"
 
-        # Add to list
+        # Add to processing list and JSON list
         categories[target_cat].append(filepath)
+        json_report[target_cat].append(filename)
 
-        # Copy the actual file (so you keep the dataset structure)
+        # Copy file
         shutil.copy2(filepath, os.path.join(output_root, target_cat, filename))
 
-    # 3. GENERATE GRIDS
-    print("\n--- Generating Visualization Grids ---")
-    BATCH_SIZE = 25  # 5x5
+    # --- EXPORT JSON ---
+    json_path = os.path.join(output_root, "classification_report.json")
+    with open(json_path, "w") as f:
+        json.dump(json_report, f, indent=4)
+    print(f"\n[JSON] Exported file list to: {json_path}")
+
+    # --- GENERATE GRIDS ---
+    print("--- Generating Visualization Grids ---")
+    BATCH_SIZE = 25
+
+    def save_grid(paths, out_name):
+        canvas = np.zeros((1500, 1500, 3), dtype=np.uint8)
+        for i, p in enumerate(paths[:25]):
+            im = cv2.imread(p)
+            if im is None:
+                continue
+            im = cv2.resize(im, (300, 300))
+            r, c = i // 5, i % 5
+            canvas[r * 300 : (r + 1) * 300, c * 300 : (c + 1) * 300] = im
+        cv2.imwrite(out_name, canvas)
 
     for cat, paths in categories.items():
         if not paths:
             continue
-
-        print(f"Processing {cat} ({len(paths)} images)...")
-
-        # Calculate how many grids we need
         num_grids = math.ceil(len(paths) / BATCH_SIZE)
-
         for i in range(num_grids):
-            # Get the batch of 25 paths
-            batch = paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE]
+            save_grid(
+                paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE],
+                os.path.join(output_root, cat, f"grid_{i:03d}.jpg"),
+            )
 
-            # Define output filename (e.g., data/splitted/shreks/grid_0.jpg)
-            grid_filename = f"grid_view_{i:03d}.jpg"
-            save_path = os.path.join(output_root, cat, grid_filename)
-
-            # Create the big image
-            save_image_grid(batch, save_path, grid_size=5, thumb_size=300)
-
-    print(
-        f"\nDone! Check the folders in '{output_root}' for 'grid_view_XXX.jpg' files."
-    )
+    print(f"Done! All results in '{output_root}'")
 
 
 def make_torch_ds(path):
