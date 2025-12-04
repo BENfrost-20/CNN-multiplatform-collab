@@ -158,60 +158,16 @@ def tuner(image_path):
     print(f"upper_white = np.array([{h_h}, {h_s}, {h_v}])")
 
 
-def save_image_grid(image_paths, output_path, grid_size=5, thumb_size=300):
-    """
-    Takes a list of image paths, reads them, resizes them,
-    and stitches them into a single grid_size x grid_size image.
-    """
-    # Create a black canvas
-    canvas_w = grid_size * thumb_size
-    canvas_h = grid_size * thumb_size
-    canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
-
-    for i, img_path in enumerate(image_paths):
-        # Stop if we exceed the grid slots
-        if i >= grid_size * grid_size:
-            break
-
-        try:
-            img = cv2.imread(img_path)
-            if img is None:
-                continue
-
-            # Resize to square thumbnail
-            img = cv2.resize(img, (thumb_size, thumb_size))
-
-            # Calculate position
-            row = i // grid_size
-            col = i % grid_size
-
-            y_start = row * thumb_size
-            x_start = col * thumb_size
-
-            # Paste into canvas
-            canvas[y_start : y_start + thumb_size, x_start : x_start + thumb_size] = img
-        except Exception as e:
-            print(f"Error processing {img_path}: {e}")
-
-    cv2.imwrite(output_path, canvas)
-    print(f"Saved grid: {output_path}")
-
-
-def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
+def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
     # 1. Setup Data Structures
-    # We store just filenames for the JSON, and full paths for processing
     categories = {"clean_imgs": [], "shreks": [], "blobs": []}
-
-    # This dict will hold just the filenames for the JSON export
     json_report = {"clean_imgs": [], "shreks": [], "blobs": []}
 
-    # Create directories
     for cat in categories:
         os.makedirs(os.path.join(output_root, cat), exist_ok=True)
 
     print(f"Scanning {input_dir}...")
 
-    # Ignore binary masks
     files = [
         f
         for f in os.listdir(input_dir)
@@ -229,19 +185,18 @@ def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
         total_pixels = h * w
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
 
-        # --- MASKS (THE PROVEN FORMULA) ---
-
-        # 1. Neon Blob (Strict)
+        # --- MASKS ---
+        # 1. Neon Blob
         lower_neon = np.array([35, 100, 100])
         upper_neon = np.array([90, 255, 255])
         mask_neon = cv2.inRange(hsv, lower_neon, upper_neon)
 
-        # 2. Swamp Shrek (Green)
+        # 2. Swamp Shrek
         lower_swamp = np.array([25, 30, 20])
         upper_swamp = np.array([100, 255, 255])
         mask_swamp = cv2.inRange(hsv, lower_swamp, upper_swamp)
 
-        # 3. Sunset Shrek (Mustard/Orange)
+        # 3. Sunset Shrek
         lower_sunset = np.array([15, 50, 50])
         upper_sunset = np.array([35, 255, 255])
         mask_sunset = cv2.inRange(hsv, lower_sunset, upper_sunset)
@@ -256,16 +211,11 @@ def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
 
         if neon_ratio > 0.005:
             target_cat = "blobs"
-        elif swamp_ratio > 0.01:
-            target_cat = "shreks"
-        elif sunset_ratio > 0.01:
+        elif swamp_ratio > 0.01 or sunset_ratio > 0.01:
             target_cat = "shreks"
 
-        # Add to processing list and JSON list
         categories[target_cat].append(filepath)
         json_report[target_cat].append(filename)
-
-        # Copy file
         shutil.copy2(filepath, os.path.join(output_root, target_cat, filename))
 
     # --- EXPORT JSON ---
@@ -274,19 +224,41 @@ def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
         json.dump(json_report, f, indent=4)
     print(f"\n[JSON] Exported file list to: {json_path}")
 
-    # --- GENERATE GRIDS ---
-    print("--- Generating Visualization Grids ---")
+    # --- GENERATE LABELED GRIDS ---
+    print("--- Generating Visual Grids with ID Labels ---")
     BATCH_SIZE = 25
 
-    def save_grid(paths, out_name):
+    def save_grid_with_labels(paths, out_name):
         canvas = np.zeros((1500, 1500, 3), dtype=np.uint8)
+
         for i, p in enumerate(paths[:25]):
             im = cv2.imread(p)
             if im is None:
                 continue
             im = cv2.resize(im, (300, 300))
+
+            # --- EXTRACT ID FROM FILENAME ---
+            filename = os.path.basename(p)
+            # Removes extension (e.g. "image_123.jpg" -> "image_123")
+            text_id = os.path.splitext(filename)[0]
+
+            # --- DRAW TEXT ---
+            # Font settings
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            # Scale down if ID is very long
+            scale = 0.7 if len(text_id) > 10 else 1.0
+            thick = 2
+            pos = (10, 40)
+
+            # Black Outline
+            cv2.putText(im, text_id, pos, font, scale, (0, 0, 0), thick + 2)
+            # White Text
+            cv2.putText(im, text_id, pos, font, scale, (255, 255, 255), thick)
+
+            # Paste
             r, c = i // 5, i % 5
             canvas[r * 300 : (r + 1) * 300, c * 300 : (c + 1) * 300] = im
+
         cv2.imwrite(out_name, canvas)
 
     for cat, paths in categories.items():
@@ -294,9 +266,10 @@ def split_export_and_grid(input_dir, output_root="data/final_dataset_split"):
             continue
         num_grids = math.ceil(len(paths) / BATCH_SIZE)
         for i in range(num_grids):
-            save_grid(
-                paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE],
-                os.path.join(output_root, cat, f"grid_{i:03d}.jpg"),
+            batch_paths = paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE]
+
+            save_grid_with_labels(
+                batch_paths, os.path.join(output_root, cat, f"grid_{i:03d}.jpg")
             )
 
     print(f"Done! All results in '{output_root}'")
