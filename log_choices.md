@@ -14,6 +14,43 @@ I think it's best to not create a test set. Use all data on train and val withou
 For now we ve implemented only static augmentation. We just augment data when we create the dataset and not each time we fetch a batch
 
 
+
+
+# Data preprocessing
+
+
+There are a series of problems in the imgs of the dataset:
+- There are "filtered shreks" -> best solution is to remove them
+- There are "caccole" -> Possible solution:
+    Randomly add other caccole
+    Try and obfuscate where they are
+- There are some imgs with added black padding
+- There are some imgs with a black gradient on the border
+- There are some imgs with "white substance" on them
+- There are some imgs that have copy of them self in the same img
+- Imgs have colored filaments or spots on them
+
+
+Artifact,Risk Level,Recommended Action
+Filtered Shreks,High (OOD),Delete. Do not attempt to use.
+Caccole / Spots,Critical (Bias),Augment. Do not obfuscate. Synthetically add similar noise to all classes to force the model to ignore it.
+Black Padding,Medium (Resolution),Crop. Write a script to crop to the non-black content before training.
+Self-Copies,High (Confusion),Crop/Delete. The model cannot handle multi-scale duplicates effectively.
+Gradients,Medium (Bias),Augment. Use heavy brightness/contrast and histogram equalization augmentations.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # Things to try
 
 ## Class activation maps
