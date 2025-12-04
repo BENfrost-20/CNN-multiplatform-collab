@@ -253,3 +253,30 @@ def fit(
         writer.close()
 
     return model, training_history
+
+
+def run_experiment(hyperparameter_dict, model_dict):
+    """
+    Complete training pipeline: load data, train model, log metrics, save best model.
+    """
+
+    # Load data
+    train_loader, val_loader = load_data(data_path, config)
+
+    # Create model, optimizer, etc.
+    model = create_model(config)
+    optimizer = ...
+    criterion = ...
+    writer = SummaryWriter(f"runs/{experiment_name}")
+
+    # Train
+    model, history = fit(
+        model,
+        train_loader,
+        val_loader,
+        ...,
+        writer=writer,
+        experiment_name=experiment_name,
+    )
+
+    return model, history

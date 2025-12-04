@@ -1,47 +1,46 @@
 import os
 
+import cv2
 import torch
-from torch.utils.data import DataLoader
-from torchvision import transforms
 
 # For stratified split
 from sklearn.model_selection import StratifiedShuffleSplit
-
-# Transformation to apply to the train and val/test set
-
-
-# TODO: Automate this computation
-
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
-
-data_transforms = {
-    "train": transforms.Compose(
-        [
-            # RandomResizedCrop is generally better than Resize for training
-            # as it changes scale and aspect ratio, forcing the model to learn robustness.
-            transforms.RandomResizedCrop(),
-            transforms.RandomHorizontalFlip(),
-            # Add ColorJitter if lighting conditions vary in your data
-            transforms.ColorJitter(
-                brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1
-            ),
-            transforms.ToTensor(),  # Converts HWC (PIL) [0,255] -> CHW (Float) [0.0, 1.0]
-            # Normalize MUST happen after ToTensor
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
-    ),
-    "val": transforms.Compose(
-        [
-            transforms.Resize(),
-            transforms.CenterCrop(),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
-    ),
-}
-
+from torch.utils.data import DataLoader
 from torchvision.datasets import ImageFolder
+
+
+def smart_crop_black_borders(image_path, output_path, tol=10):
+    """
+    Removes black padding/gradients by finding the bounding box of non-black pixels.
+    tol: Tolerance for 'black' (0 is pure black, 10 allows for dark noise/gradients).
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        print(f"Error reading {image_path}")
+        return
+
+    # Convert to grayscale and threshold
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # Create a mask where pixels > tol are white, others are black
+    _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
+
+    # Find contours of the non-black content
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    if contours:
+        # Find the largest contour (assuming the object is the main thing)
+        c = max(contours, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(c)
+
+        # Sanity check: If crop is too small (e.g., just a speck of dust), ignore it
+        if w > 50 and h > 50:
+            crop = img[y : y + h, x : x + w]
+            cv2.imwrite(output_path, crop)
+        else:
+            print(f"Skipping {image_path}: Content too small (likely empty/noise).")
+    else:
+        print(f"Skipping {image_path}: Image is purely black.")
+
 
 def make_torch_ds(path):
     """
@@ -50,17 +49,20 @@ def make_torch_ds(path):
     dataset = ImageFolder(root=path)
     return dataset
 
+
 def make_split(train_ds, val_pct):
     """
     Split data into train and val set
     """
     # Extract targets/labels from the dataset
-    if hasattr(train_ds, 'targets'):
+    if hasattr(train_ds, "targets"):
         targets = train_ds.targets
-    elif hasattr(train_ds, 'labels'):
+    elif hasattr(train_ds, "labels"):
         targets = train_ds.labels
     else:
-        raise AttributeError("Dataset must have 'targets' or 'labels' attribute for stratified split.")
+        raise AttributeError(
+            "Dataset must have 'targets' or 'labels' attribute for stratified split."
+        )
 
     indices = list(range(len(train_ds)))
     sss = StratifiedShuffleSplit(n_splits=1, test_size=val_pct, random_state=42)
