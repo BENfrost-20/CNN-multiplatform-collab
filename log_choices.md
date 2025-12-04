@@ -50,7 +50,7 @@ Gradients,Medium (Bias),Augment. Use heavy brightness/contrast and histogram equ
 - [ ] Find the shrek and scrape them from the dataset
 
 
-
+CHOICE: 
 
 
 
