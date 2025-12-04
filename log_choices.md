@@ -51,7 +51,7 @@ Overlapped images with masks. Masks have same size as images but they also conta
 - [ ] Find the shrek and scrape them from the dataset
 
 
-
+CHOICE: 
 
 
 

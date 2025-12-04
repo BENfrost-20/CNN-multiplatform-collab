@@ -1,7 +1,12 @@
+import os
+
 import numpy as np
 import torch
 from sklearn.metrics import f1_score
+from torch.utils.tensorboard import SummaryWriter
 
+from my_lib.data_module import prepare_dataloaders
+from my_lib.model import ResNet18
 from my_lib.utils import log_metrics_to_tensorboard
 
 
@@ -255,28 +260,168 @@ def fit(
     return model, training_history
 
 
-def run_experiment(hyperparameter_dict, model_dict):
+def run_experiment(
+    experiment_name: str = "resnet18_baseline",
+    # Data parameters
+    data_dir: str = "data",
+    classification_json: str = "manual_fix_classification_report.json",
+    img_size: int = 224,
+    batch_size: int = 32,
+    val_split: float = 0.2,
+    caccola_prob: float = 0.0,
+    # Model parameters
+    num_classes: int = 4,
+    pretrained: bool = True,
+    freeze_backbone: bool = False,
+    dropout: float = 0.0,
+    # Training parameters
+    epochs: int = 10,
+    lr: float = 1e-4,
+    weight_decay: float = 1e-4,
+    l1_lambda: float = 0.0,
+    l2_lambda: float = 0.0,
+    # Early stopping
+    patience: int = 10,
+    evaluation_metric: str = "val_f1",
+    # Misc
+    seed: int = 42,
+    verbose: int = 1,
+):
     """
-    Complete training pipeline: load data, train model, log metrics, save best model.
+    Complete training pipeline for ResNet18: load data, train model, log metrics, save best model.
+
+    Args:
+        experiment_name: Name for the experiment (used for saving models and logs)
+        data_dir: Root data directory
+        classification_json: Path to JSON with shrek/blob classification
+        img_size: Input image size (square)
+        batch_size: Training batch size
+        val_split: Fraction for validation set
+        caccola_prob: Probability of caccola overlay augmentation (0 to disable)
+        num_classes: Number of output classes
+        pretrained: Use ImageNet pretrained weights
+        freeze_backbone: Freeze ResNet backbone (train only classifier)
+        dropout: Dropout rate before classifier
+        epochs: Maximum training epochs
+        lr: Learning rate
+        weight_decay: AdamW weight decay
+        l1_lambda: L1 regularization coefficient
+        l2_lambda: L2 regularization coefficient
+        patience: Early stopping patience (0 to disable)
+        evaluation_metric: Metric to monitor for early stopping
+        seed: Random seed
+        verbose: Print frequency (1 = every epoch)
+
+    Returns:
+        tuple: (trained_model, training_history, dataset_info)
     """
+    # Set seeds for reproducibility
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
-    # Load data
-    train_loader, val_loader = load_data(data_path, config)
+    # Device setup
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
 
-    # Create model, optimizer, etc.
-    model = create_model(config)
-    optimizer = ...
-    criterion = ...
+    # Create models directory
+    os.makedirs("models", exist_ok=True)
+
+    # =========================================================================
+    # 1. Load Data
+    # =========================================================================
+    print("\n" + "=" * 60)
+    print("LOADING DATA")
+    print("=" * 60)
+
+    train_loader, val_loader, dataset_info = prepare_dataloaders(
+        data_dir=data_dir,
+        classification_json=classification_json,
+        img_size=img_size,
+        batch_size=batch_size,
+        val_split=val_split,
+        exclude_shreks=True,
+        seed=seed,
+        caccola_prob=caccola_prob,
+    )
+
+    # =========================================================================
+    # 2. Create Model
+    # =========================================================================
+    print("\n" + "=" * 60)
+    print("CREATING MODEL")
+    print("=" * 60)
+
+    model_config = {
+        "model_name": experiment_name,
+        "num_classes": num_classes,
+        "pretrained": pretrained,
+        "freeze_backbone": freeze_backbone,
+        "dropout": dropout,
+    }
+
+    model = ResNet18(model_config)
+    model = model.to(device)
+
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print("Model: ResNet18")
+    print(f"Total parameters: {total_params:,}")
+    print(f"Trainable parameters: {trainable_params:,}")
+
+    # =========================================================================
+    # 3. Setup Training Components
+    # =========================================================================
+    criterion = torch.nn.CrossEntropyLoss()
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+    scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+
+    # TensorBoard writer
     writer = SummaryWriter(f"runs/{experiment_name}")
 
-    # Train
+    # =========================================================================
+    # 4. Train Model
+    # =========================================================================
+    print("\n" + "=" * 60)
+    print("TRAINING")
+    print("=" * 60)
+
     model, history = fit(
-        model,
-        train_loader,
-        val_loader,
-        ...,
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        epochs=epochs,
+        criterion=criterion,
+        optimizer=optimizer,
+        scaler=scaler,
+        device=device,
+        l1_lambda=l1_lambda,
+        l2_lambda=l2_lambda,
+        patience=patience,
+        evaluation_metric=evaluation_metric,
+        mode="max",
+        restore_best_weights=True,
         writer=writer,
+        verbose=verbose,
         experiment_name=experiment_name,
     )
 
-    return model, history
+    # =========================================================================
+    # 5. Final Summary
+    # =========================================================================
+    print("\n" + "=" * 60)
+    print("TRAINING COMPLETE")
+    print("=" * 60)
+
+    best_val_f1 = max(history["val_f1"])
+    best_epoch = history["val_f1"].index(best_val_f1) + 1
+    print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
+    print(f"Model saved to: models/{experiment_name}_model.pt")
+    print(f"TensorBoard logs: runs/{experiment_name}")
+
+    return model, history, dataset_info

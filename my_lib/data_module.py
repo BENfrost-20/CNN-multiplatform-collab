@@ -1,47 +1,18 @@
 import json
 import math
 import os
+import random
 import shutil
 
+import albumentations as A
 import cv2
 import numpy as np
+import pandas as pd
 import torch
+from albumentations.pytorch import ToTensorV2
 from sklearn.model_selection import StratifiedShuffleSplit
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torchvision.datasets import ImageFolder
-
-
-def smart_crop_black_borders(image_path, output_path, tol=10):
-    """
-    Removes black padding/gradients by finding the bounding box of non-black pixels.
-    tol: Tolerance for 'black' (0 is pure black, 10 allows for dark noise/gradients).
-    """
-    img = cv2.imread(image_path)
-    if img is None:
-        print(f"Error reading {image_path}")
-        return
-
-    # Convert to grayscale and threshold
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    # Create a mask where pixels > tol are white, others are black
-    _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
-
-    # Find contours of the non-black content
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    if contours:
-        # Find the largest contour (assuming the object is the main thing)
-        c = max(contours, key=cv2.contourArea)
-        x, y, w, h = cv2.boundingRect(c)
-
-        # Sanity check: If crop is too small (e.g., just a speck of dust), ignore it
-        if w > 50 and h > 50:
-            crop = img[y : y + h, x : x + w]
-            cv2.imwrite(output_path, crop)
-        else:
-            print(f"Skipping {image_path}: Content too small (likely empty/noise).")
-    else:
-        print(f"Skipping {image_path}: Image is purely black.")
 
 
 def extract_custom_caccola(input_path, output_path="caccola.png"):
@@ -321,3 +292,487 @@ def make_loader(ds, batch_size, shuffle, drop_last):
         pin_memory_device="cuda" if torch.cuda.is_available() else "",
         prefetch_factor=4,  # Load 4 batches ahead
     )
+
+
+# =============================================================================
+# Custom Dataset with Albumentations
+# =============================================================================
+
+
+class FilteredImageDataset(Dataset):
+    """
+    Custom PyTorch Dataset that:
+    1. Filters out shrek images based on a JSON classification report
+    2. Applies Albumentations transforms
+    3. Returns (image, label) pairs
+    """
+
+    def __init__(
+        self,
+        data_dir: str,
+        labels_csv: str,
+        classification_json: str = None,
+        transform=None,
+        exclude_shreks: bool = True,
+        caccola_overlay: "CaccolaOverlay" = None,
+        blob_filenames: set = None,
+    ):
+        """
+        Args:
+            data_dir: Path to the folder containing images (e.g., 'data/train_data')
+            labels_csv: Path to the labels CSV file (e.g., 'data/train_labels.csv')
+            classification_json: Path to the JSON with shrek/blob/clean classification
+            transform: Albumentations transform to apply
+            exclude_shreks: Whether to exclude shrek images from the dataset
+            caccola_overlay: CaccolaOverlay instance for augmentation (applied before transform)
+            blob_filenames: Set of filenames to skip caccola augmentation
+        """
+        self.data_dir = data_dir
+        self.transform = transform
+        self.caccola_overlay = caccola_overlay
+        self.blob_filenames = blob_filenames or set()
+
+        # Load labels
+        labels_df = pd.read_csv(labels_csv)
+
+        # Create label encoding
+        unique_labels = sorted(labels_df["label"].unique())
+        self.label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
+        self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
+        self.num_classes = len(unique_labels)
+
+        # Filter out shreks if requested
+        exclude_set = set()
+        if (
+            exclude_shreks
+            and classification_json
+            and os.path.exists(classification_json)
+        ):
+            with open(classification_json, "r") as f:
+                classification = json.load(f)
+            exclude_set = set(classification.get("shreks", []))
+            print(f"Excluding {len(exclude_set)} shrek images from dataset")
+
+        # Build filtered samples list
+        self.samples = []
+        for _, row in labels_df.iterrows():
+            filename = row["sample_index"]
+            if filename not in exclude_set:
+                img_path = os.path.join(data_dir, filename)
+                if os.path.exists(img_path):
+                    label_idx = self.label_to_idx[row["label"]]
+                    self.samples.append((img_path, label_idx))
+
+        print(
+            f"Dataset created with {len(self.samples)} samples ({self.num_classes} classes)"
+        )
+        print(f"Classes: {self.label_to_idx}")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        img_path, label = self.samples[idx]
+        filename = os.path.basename(img_path)
+
+        # Load image with OpenCV (BGR)
+        image = cv2.imread(img_path)
+
+        # Remove black borders
+        image = self._crop_black_borders(image, tol=10)
+
+        # Convert to RGB
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+        # Apply caccola overlay (skip for blob images)
+        if self.caccola_overlay is not None and filename not in self.blob_filenames:
+            image = self.caccola_overlay.apply(image)
+
+        # Apply transforms
+        if self.transform:
+            transformed = self.transform(image=image)
+            image = transformed["image"]
+
+        return image, label
+
+    def _crop_black_borders(self, img, tol=10):
+        """
+        Removes black padding/gradients by finding the bounding box of non-black pixels.
+        Returns the cropped image (in-memory, no file saving).
+        """
+        if img is None:
+            return img
+
+        # Convert to grayscale and threshold
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
+
+        # Find contours of the non-black content
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        if contours:
+            # Find the largest contour
+            c = max(contours, key=cv2.contourArea)
+            x, y, w, h = cv2.boundingRect(c)
+
+            # Sanity check: If crop is too small, return original
+            if w > 50 and h > 50:
+                return img[y : y + h, x : x + w]
+
+        # Return original if no valid crop found
+        return img
+
+    @property
+    def targets(self):
+        """Return list of all labels for stratified splitting"""
+        return [label for _, label in self.samples]
+
+
+# =============================================================================
+# Custom Caccola Overlay Transform
+# =============================================================================
+
+
+class CaccolaOverlay:
+    """
+    Overlay augmentation that places the caccola.png (Shrek cutout)
+    randomly positioned and rotated on the image.
+
+    This is used as a data augmentation to make the model robust against
+    the Shrek artifacts that appear in some images.
+    """
+
+    def __init__(
+        self,
+        caccola_path: str = "caccola.png",
+        scale_range: tuple = (0.1, 0.3),
+        p: float = 0.5,
+    ):
+        """
+        Args:
+            caccola_path: Path to the caccola.png file (RGBA image)
+            scale_range: (min, max) scale factor relative to image size
+            p: Probability of applying the transform
+        """
+        self.caccola_path = caccola_path
+        self.scale_range = scale_range
+        self.p = p
+
+        # Load caccola image with alpha channel
+        self.caccola = None
+        if os.path.exists(caccola_path):
+            self.caccola = cv2.imread(caccola_path, cv2.IMREAD_UNCHANGED)
+            if self.caccola is not None and self.caccola.shape[2] == 4:
+                # Convert BGR to RGB, keep alpha
+                self.caccola = cv2.cvtColor(self.caccola, cv2.COLOR_BGRA2RGBA)
+            print(f"Loaded caccola overlay from {caccola_path}")
+        else:
+            print(f"Warning: caccola.png not found at {caccola_path}")
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        """Apply the caccola overlay to the image."""
+        if self.caccola is None:
+            return img
+
+        if random.random() > self.p:
+            return img
+
+        img_h, img_w = img.shape[:2]
+        caccola_h, caccola_w = self.caccola.shape[:2]
+
+        # Random scale
+        scale = random.uniform(*self.scale_range)
+        target_size = int(min(img_h, img_w) * scale)
+
+        # Maintain aspect ratio
+        aspect = caccola_w / caccola_h
+        if aspect > 1:
+            new_w = target_size
+            new_h = int(target_size / aspect)
+        else:
+            new_h = target_size
+            new_w = int(target_size * aspect)
+
+        # Ensure minimum size
+        new_w = max(10, new_w)
+        new_h = max(10, new_h)
+
+        # Resize caccola
+        caccola_resized = cv2.resize(
+            self.caccola, (new_w, new_h), interpolation=cv2.INTER_AREA
+        )
+
+        # Random rotation
+        angle = random.uniform(0, 360)
+        center = (new_w // 2, new_h // 2)
+        rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+
+        # Calculate new bounding box size after rotation
+        cos = abs(rotation_matrix[0, 0])
+        sin = abs(rotation_matrix[0, 1])
+        new_w_rot = int(new_h * sin + new_w * cos)
+        new_h_rot = int(new_h * cos + new_w * sin)
+
+        # Adjust rotation matrix for new size
+        rotation_matrix[0, 2] += (new_w_rot - new_w) / 2
+        rotation_matrix[1, 2] += (new_h_rot - new_h) / 2
+
+        # Rotate with transparent background
+        caccola_rotated = cv2.warpAffine(
+            caccola_resized,
+            rotation_matrix,
+            (new_w_rot, new_h_rot),
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0, 0),
+        )
+
+        rot_h, rot_w = caccola_rotated.shape[:2]
+
+        # Random position (ensure it's at least partially visible)
+        max_x = img_w - rot_w // 2
+        max_y = img_h - rot_h // 2
+        min_x = -rot_w // 2
+        min_y = -rot_h // 2
+
+        x = random.randint(min_x, max(min_x, max_x))
+        y = random.randint(min_y, max(min_y, max_y))
+
+        # Overlay with alpha blending
+        img_result = img.copy()
+
+        # Calculate overlap region
+        x1_img = max(0, x)
+        y1_img = max(0, y)
+        x2_img = min(img_w, x + rot_w)
+        y2_img = min(img_h, y + rot_h)
+
+        x1_cac = max(0, -x)
+        y1_cac = max(0, -y)
+        x2_cac = x1_cac + (x2_img - x1_img)
+        y2_cac = y1_cac + (y2_img - y1_img)
+
+        if x2_img > x1_img and y2_img > y1_img:
+            # Extract regions
+            roi = img_result[y1_img:y2_img, x1_img:x2_img]
+            caccola_region = caccola_rotated[y1_cac:y2_cac, x1_cac:x2_cac]
+
+            # Alpha blending
+            if caccola_region.shape[2] == 4:
+                alpha = caccola_region[:, :, 3:4] / 255.0
+                rgb = caccola_region[:, :, :3]
+
+                blended = (1 - alpha) * roi + alpha * rgb
+                img_result[y1_img:y2_img, x1_img:x2_img] = blended.astype(np.uint8)
+
+        return img_result
+
+
+# =============================================================================
+# Transform Definitions
+# =============================================================================
+
+
+def get_train_transforms(
+    img_size: int = 512,
+    mean: list = None,
+    std: list = None,
+):
+    """
+    Get Albumentations transforms for training set (letterbox method).
+
+    Letterbox: Resize image to fit within img_size while maintaining aspect ratio,
+    then pad the shorter side with black to reach target size.
+
+    Note: Caccola overlay is applied separately in the dataset, not here.
+
+    Args:
+        img_size: Target image size (square)
+        mean: RGB channel means for normalization (default: ImageNet values)
+        std: RGB channel stds for normalization (default: ImageNet values)
+    """
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
+    if std is None:
+        std = [0.229, 0.224, 0.225]  # ImageNet defaults
+
+    return A.Compose(
+        [
+            # Letterbox: resize maintaining aspect ratio, then pad to square
+            A.LongestMaxSize(max_size=img_size),
+            A.PadIfNeeded(
+                min_height=img_size,
+                min_width=img_size,
+                border_mode=cv2.BORDER_CONSTANT,
+                fill=(0, 0, 0),  # Black padding
+            ),
+            # Normalize and convert to tensor
+            A.Normalize(mean=mean, std=std),
+            ToTensorV2(),
+        ]
+    )
+
+
+def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None):
+    """
+    Get Albumentations transforms for validation/test set (letterbox method).
+
+    Letterbox: Resize image to fit within img_size while maintaining aspect ratio,
+    then pad the shorter side with black to reach target size.
+
+    Args:
+        img_size: Target image size (square)
+        mean: RGB channel means for normalization (default: ImageNet values)
+        std: RGB channel stds for normalization (default: ImageNet values)
+    """
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
+    if std is None:
+        std = [0.229, 0.224, 0.225]  # ImageNet defaults
+
+    return A.Compose(
+        [
+            # Letterbox: resize maintaining aspect ratio, then pad to square
+            A.LongestMaxSize(max_size=img_size),
+            A.PadIfNeeded(
+                min_height=img_size,
+                min_width=img_size,
+                border_mode=cv2.BORDER_CONSTANT,
+                fill=(0, 0, 0),  # Black padding
+            ),
+            # Normalize and convert to tensor
+            A.Normalize(mean=mean, std=std),
+            ToTensorV2(),
+        ]
+    )
+
+
+# =============================================================================
+# Main Pipeline Function
+# =============================================================================
+
+
+def prepare_dataloaders(
+    data_dir: str = "data",
+    classification_json: str = "manual_fix_classification_report.json",
+    img_size: int = 512,
+    batch_size: int = 16,
+    val_split: float = 0.2,
+    exclude_shreks: bool = True,
+    mean: list = None,
+    std: list = None,
+    seed: int = 42,
+    caccola_path: str = "caccola.png",
+    caccola_prob: float = 0.5,
+):
+    """
+    Complete data pipeline that:
+    1. Removes shreks from training set based on classification JSON
+    2. Creates train/val split with stratification
+    3. Applies appropriate transforms (caccola overlay augmentation for train, none for val)
+    4. Skips caccola augmentation for blob images
+    5. Returns DataLoaders ready for training
+
+    Args:
+        data_dir: Root data directory containing train_data/, train_labels.csv
+        classification_json: Path to JSON with shrek/blob/clean classification
+        img_size: Target image size for the model
+        batch_size: Batch size for DataLoaders
+        val_split: Fraction of data to use for validation
+        exclude_shreks: Whether to exclude shrek images
+        mean: RGB means for normalization (computed from your dataset)
+        std: RGB stds for normalization (computed from your dataset)
+        seed: Random seed for reproducibility
+        caccola_path: Path to caccola.png for overlay augmentation
+        caccola_prob: Probability of applying caccola overlay (0 to disable)
+
+    Returns:
+        train_loader, val_loader, dataset_info (dict with class mappings etc.)
+    """
+    # torch.manual_seed(seed)
+    # np.random.seed(seed)
+
+    train_data_path = os.path.join(data_dir, "train_data")
+    labels_csv_path = os.path.join(data_dir, "train_labels.csv")
+
+    # Load blob filenames to skip caccola augmentation
+    blob_filenames = set()
+    if classification_json and os.path.exists(classification_json):
+        with open(classification_json, "r") as f:
+            classification = json.load(f)
+        blob_filenames = set(classification.get("blobs", []))
+
+    # Create caccola overlay for training augmentation
+    caccola_overlay = None
+    if caccola_prob > 0:
+        caccola_overlay = CaccolaOverlay(
+            caccola_path=caccola_path,
+            scale_range=(0.1, 0.3),
+            p=caccola_prob,
+        )
+        if blob_filenames:
+            print(f"Skipping caccola for {len(blob_filenames)} blob images")
+
+    # Create full dataset (without transforms initially for splitting)
+    full_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=None,  # No transform yet
+        exclude_shreks=exclude_shreks,
+    )
+
+    # Stratified split
+    targets = full_dataset.targets
+    indices = list(range(len(full_dataset)))
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
+    train_idx, val_idx = next(sss.split(indices, targets))
+
+    # Get transforms
+    train_transform = get_train_transforms(img_size=img_size, mean=mean, std=std)
+    val_transform = get_val_transforms(img_size=img_size, mean=mean, std=std)
+
+    # Create separate datasets with appropriate transforms
+    # Training dataset gets caccola overlay (blobs are skipped)
+    train_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=train_transform,
+        exclude_shreks=exclude_shreks,
+        caccola_overlay=caccola_overlay,
+        blob_filenames=blob_filenames,
+    )
+    train_subset = torch.utils.data.Subset(train_dataset, train_idx)
+
+    val_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=val_transform,
+        exclude_shreks=exclude_shreks,
+    )
+    val_subset = torch.utils.data.Subset(val_dataset, val_idx)
+
+    # Create DataLoaders
+    train_loader = make_loader(
+        train_subset, batch_size=batch_size, shuffle=True, drop_last=True
+    )
+    val_loader = make_loader(
+        val_subset, batch_size=batch_size, shuffle=False, drop_last=False
+    )
+
+    # Dataset info
+    dataset_info = {
+        "num_classes": full_dataset.num_classes,
+        "label_to_idx": full_dataset.label_to_idx,
+        "idx_to_label": full_dataset.idx_to_label,
+        "train_size": len(train_idx),
+        "val_size": len(val_idx),
+        "img_size": img_size,
+    }
+
+    print("\n=== DataLoaders Ready ===")
+    print(f"Train: {len(train_idx)} samples, Val: {len(val_idx)} samples")
+    print(f"Batch size: {batch_size}, Image size: {img_size}x{img_size}")
+
+    return train_loader, val_loader, dataset_info
