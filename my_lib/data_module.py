@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 from glob import glob
@@ -235,6 +236,130 @@ def catalog_affected_images(input_dir, output_base="data/caccole", min_area=500)
     print(f"Total Affected Images: {len(affected_dict)}")
     print(f"Images copied to: {imgs_output_dir}")
     print(f"Log saved to: {json_path}")
+
+
+def save_image_grid(image_paths, output_path, grid_size=5, thumb_size=300):
+    """
+    Takes a list of image paths, reads them, resizes them,
+    and stitches them into a single grid_size x grid_size image.
+    """
+    # Create a black canvas
+    canvas_w = grid_size * thumb_size
+    canvas_h = grid_size * thumb_size
+    canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+
+    for i, img_path in enumerate(image_paths):
+        # Stop if we exceed the grid slots
+        if i >= grid_size * grid_size:
+            break
+
+        try:
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+
+            # Resize to square thumbnail
+            img = cv2.resize(img, (thumb_size, thumb_size))
+
+            # Calculate position
+            row = i // grid_size
+            col = i % grid_size
+
+            y_start = row * thumb_size
+            x_start = col * thumb_size
+
+            # Paste into canvas
+            canvas[y_start : y_start + thumb_size, x_start : x_start + thumb_size] = img
+        except Exception as e:
+            print(f"Error processing {img_path}: {e}")
+
+    cv2.imwrite(output_path, canvas)
+    print(f"Saved grid: {output_path}")
+
+
+def split_and_grid_visualize(input_dir, output_root="data/splitted_imgs"):
+    # 1. Setup Lists to hold paths
+    categories = {"clean_imgs": [], "shreks": [], "blobs": []}
+
+    # Setup output directories
+    for cat in categories:
+        os.makedirs(os.path.join(output_root, cat), exist_ok=True)
+
+    print(f"Scanning {input_dir}...")
+
+    # 2. SCAN & CLASSIFY
+    files = [
+        f
+        for f in os.listdir(input_dir)
+        if f.lower().endswith((".jpg", ".png", ".jpeg"))
+        and not f.lower().startswith("mask")
+    ]
+
+    for filename in files:
+        filepath = os.path.join(input_dir, filename)
+        img = cv2.imread(filepath)
+        if img is None:
+            continue
+
+        h, w = img.shape[:2]
+        total_pixels = h * w
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+        # --- DETECTION LOGIC ---
+        # Mask 1: Neon (Caccole)
+        lower_neon = np.array([35, 100, 100])
+        upper_neon = np.array([90, 255, 255])
+        mask_neon = cv2.inRange(hsv, lower_neon, upper_neon)
+
+        # Mask 2: Swamp (Shreks)
+        lower_swamp = np.array([25, 30, 20])
+        upper_swamp = np.array([100, 255, 255])
+        mask_swamp = cv2.inRange(hsv, lower_swamp, upper_swamp)
+
+        neon_ratio = cv2.countNonZero(mask_neon) / total_pixels
+        swamp_ratio = cv2.countNonZero(mask_swamp) / total_pixels
+
+        # --- SORTING ---
+        target_cat = "clean_imgs"
+
+        if neon_ratio > 0.005:
+            target_cat = "blobs"
+        elif swamp_ratio > 0.01:  # > 10% coverage
+            target_cat = "shreks"
+
+        # Add to list
+        categories[target_cat].append(filepath)
+
+        # Copy the actual file (so you keep the dataset structure)
+        shutil.copy2(filepath, os.path.join(output_root, target_cat, filename))
+
+    # 3. GENERATE GRIDS
+    print("\n--- Generating Visualization Grids ---")
+    BATCH_SIZE = 25  # 5x5
+
+    for cat, paths in categories.items():
+        if not paths:
+            continue
+
+        print(f"Processing {cat} ({len(paths)} images)...")
+
+        # Calculate how many grids we need
+        num_grids = math.ceil(len(paths) / BATCH_SIZE)
+
+        for i in range(num_grids):
+            # Get the batch of 25 paths
+            batch = paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE]
+
+            # Define output filename (e.g., data/splitted/shreks/grid_0.jpg)
+            grid_filename = f"grid_view_{i:03d}.jpg"
+            save_path = os.path.join(output_root, cat, grid_filename)
+
+            # Create the big image
+            save_image_grid(batch, save_path, grid_size=5, thumb_size=300)
+
+    print(
+        f"\nDone! Check the folders in '{output_root}' for 'grid_view_XXX.jpg' files."
+    )
 
 
 def make_torch_ds(path):
