@@ -38,10 +38,16 @@ Black Padding,Medium (Resolution),Crop. Write a script to crop to the non-black 
 Self-Copies,High (Confusion),Crop/Delete. The model cannot handle multi-scale duplicates effectively.
 Gradients,Medium (Bias),Augment. Use heavy brightness/contrast and histogram equalization augmentations.
 
+# TODO:
 
+## (Probably) Manual fixes
+- [ ] Find the mirrored imgs and but them in a list
 
-
-
+# Automated fixes:
+- [ ] Find the shrek and put them in a list
+- [x] Black padding / gradients -> FIXED with smart_crop_black_borders
+- [ ] Automaticly add green blobs
+- [ ] 
 
 
 

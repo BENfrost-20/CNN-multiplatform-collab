@@ -1,9 +1,11 @@
+import json
 import os
+import shutil
+from glob import glob
 
 import cv2
+import numpy as np
 import torch
-
-# For stratified split
 from sklearn.model_selection import StratifiedShuffleSplit
 from torch.utils.data import DataLoader
 from torchvision.datasets import ImageFolder
@@ -40,6 +42,199 @@ def smart_crop_black_borders(image_path, output_path, tol=10):
             print(f"Skipping {image_path}: Content too small (likely empty/noise).")
     else:
         print(f"Skipping {image_path}: Image is purely black.")
+
+
+def extract_custom_caccola(input_path, output_path="caccola.png"):
+    img = cv2.imread(input_path)
+
+    # --- 1. THE GREEN BODY (Keep this standard) ---
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    lower_green = np.array([35, 50, 50])  # Standard Shrek Green
+    upper_green = np.array([90, 255, 255])
+    mask_green = cv2.inRange(hsv, lower_green, upper_green)
+
+    # --- 2. THE SHINE (Your Custom Values) ---
+    # PLUG YOUR SLIDER NUMBERS HERE!
+    # Order: [Hue, Saturation, Value]
+
+    # From "Low" sliders
+    lower_shine = np.array([0, 16, 160])
+
+    # From "High" sliders
+    upper_shine = np.array([84, 255, 255])
+
+    mask_shine = cv2.inRange(hsv, lower_shine, upper_shine)
+
+    # --- 3. MERGE & CLEAN ---
+    # We combine the Green Body AND your Custom Shine
+    final_mask = cv2.bitwise_or(mask_green, mask_shine)
+
+    # Clean up noise (morphological opening/closing)
+    kernel = np.ones((5, 5), np.uint8)
+    final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_OPEN, kernel)
+    final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_CLOSE, kernel)
+
+    # --- 4. CROP TO CONTENT ---
+    contours, _ = cv2.findContours(
+        final_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    if contours:
+        c = max(contours, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(c)
+
+        # Add padding
+        pad = 5
+        x, y = max(0, x - pad), max(0, y - pad)
+        w, h = w + 2 * pad, h + 2 * pad
+
+        # Crop
+        img_crop = img[y : y + h, x : x + w]
+        mask_crop = final_mask[y : y + h, x : x + w]
+
+        # Save as Transparent PNG
+        b, g, r = cv2.split(img_crop)
+        rgba = [b, g, r, mask_crop]
+        cv2.imwrite(output_path, cv2.merge(rgba, 4))
+        print(f"Saved with custom tuning to {output_path}")
+    else:
+        print("Nothing found. Check your values!")
+
+
+def tuner(image_path):
+    def nothing(x):
+        pass
+
+    # Load image
+    img = cv2.imread(image_path)
+    # Resize if too big so it fits on screen
+    img = cv2.resize(img, (0, 0), fx=0.5, fy=0.5)
+
+    cv2.namedWindow("Tuner")
+
+    # Create Trackbars for Lower and Upper HSV
+    # Initial values set to your current "Lax" settings
+    cv2.createTrackbar("Low H", "Tuner", 0, 179, nothing)
+    cv2.createTrackbar("High H", "Tuner", 180, 179, nothing)
+
+    cv2.createTrackbar("Low S", "Tuner", 0, 255, nothing)
+    cv2.createTrackbar("High S", "Tuner", 130, 255, nothing)  # Try moving this one!
+
+    cv2.createTrackbar("Low V", "Tuner", 150, 255, nothing)
+    cv2.createTrackbar("High V", "Tuner", 255, 255, nothing)
+
+    while True:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+        # Get current positions of all trackbars
+        l_h = cv2.getTrackbarPos("Low H", "Tuner")
+        h_h = cv2.getTrackbarPos("High H", "Tuner")
+        l_s = cv2.getTrackbarPos("Low S", "Tuner")
+        h_s = cv2.getTrackbarPos("High S", "Tuner")
+        l_v = cv2.getTrackbarPos("Low V", "Tuner")
+        h_v = cv2.getTrackbarPos("High V", "Tuner")
+
+        lower_bound = np.array([l_h, l_s, l_v])
+        upper_bound = np.array([h_h, h_s, h_v])
+
+        # Create Mask
+        mask = cv2.inRange(hsv, lower_bound, upper_bound)
+
+        # Show the result: original image overlaid with the mask
+        result = cv2.bitwise_and(img, img, mask=mask)
+
+        # Stack vertically for easy comparison
+        stacked = np.hstack((img, result))
+        cv2.imshow("Tuner", stacked)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == 27:  # Press 'ESC' to exit
+            break
+
+    cv2.destroyAllWindows()
+
+    print("Final Values to copy:")
+    print(f"lower_white = np.array([{l_h}, {l_s}, {l_v}])")
+    print(f"upper_white = np.array([{h_h}, {h_s}, {h_v}])")
+
+
+def catalog_affected_images(input_dir, output_base="data/caccole", min_area=500):
+    """
+    Scans input_dir for images containing green blobs.
+    Saves affected images to data/caccole/imgs.
+    Saves a JSON dict to data/caccole/affected_log.json.
+
+    min_area: Minimum size (in pixels) of the blob to count as a detection.
+    """
+
+    # 1. Setup Directories
+    imgs_output_dir = os.path.join(output_base, "imgs")
+    os.makedirs(imgs_output_dir, exist_ok=True)
+
+    # Supported extensions
+    exts = ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
+    files = []
+    for ext in exts:
+        files.extend(glob(os.path.join(input_dir, ext)))
+
+    affected_dict = {}
+
+    print(f"Scanning {len(files)} images...")
+
+    for filepath in files:
+        filename = os.path.basename(filepath)
+        img = cv2.imread(filepath)
+
+        if img is None:
+            continue
+
+        # 2. "Modified Extract" Logic (Detection)
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+        # Standard Shrek Green Range
+        lower_green = np.array([35, 50, 50])
+        upper_green = np.array([90, 255, 255])
+        mask = cv2.inRange(hsv, lower_green, upper_green)
+
+        # Clean noise
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+        # 3. Check for Blob Presence
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        is_affected = False
+        max_area = 0
+
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area > min_area:
+                is_affected = True
+                max_area = max(max_area, area)
+
+        # 4. Action if Affected
+        if is_affected:
+            # Copy original image to the separate folder
+            dst_path = os.path.join(imgs_output_dir, filename)
+            shutil.copy2(filepath, dst_path)
+
+            # Add to dictionary (storing the size of the blob is useful for sorting later)
+            affected_dict[filename] = {
+                "status": "affected",
+                "blob_area": max_area,
+                "original_path": filepath,
+            }
+            print(f"[FOUND] {filename} (Blob size: {max_area})")
+
+    # 5. Save Dictionary to JSON
+    json_path = os.path.join(output_base, "affected_imgs.json")
+    with open(json_path, "w") as f:
+        json.dump(affected_dict, f, indent=4)
+
+    print("\n--- Process Complete ---")
+    print(f"Total Affected Images: {len(affected_dict)}")
+    print(f"Images copied to: {imgs_output_dir}")
+    print(f"Log saved to: {json_path}")
 
 
 def make_torch_ds(path):
