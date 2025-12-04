@@ -3,11 +3,14 @@ import math
 import os
 import shutil
 
+import albumentations as A
 import cv2
 import numpy as np
+import pandas as pd
 import torch
+from albumentations.pytorch import ToTensorV2
 from sklearn.model_selection import StratifiedShuffleSplit
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torchvision.datasets import ImageFolder
 
 
@@ -321,3 +324,274 @@ def make_loader(ds, batch_size, shuffle, drop_last):
         pin_memory_device="cuda" if torch.cuda.is_available() else "",
         prefetch_factor=4,  # Load 4 batches ahead
     )
+
+
+# =============================================================================
+# Custom Dataset with Albumentations
+# =============================================================================
+
+
+class FilteredImageDataset(Dataset):
+    """
+    Custom PyTorch Dataset that:
+    1. Filters out shrek images based on a JSON classification report
+    2. Applies Albumentations transforms
+    3. Returns (image, label) pairs
+    """
+
+    def __init__(
+        self,
+        data_dir: str,
+        labels_csv: str,
+        classification_json: str = None,
+        transform=None,
+        exclude_shreks: bool = True,
+    ):
+        """
+        Args:
+            data_dir: Path to the folder containing images (e.g., 'data/train_data')
+            labels_csv: Path to the labels CSV file (e.g., 'data/train_labels.csv')
+            classification_json: Path to the JSON with shrek/blob/clean classification
+            transform: Albumentations transform to apply
+            exclude_shreks: Whether to exclude shrek images from the dataset
+        """
+        self.data_dir = data_dir
+        self.transform = transform
+
+        # Load labels
+        labels_df = pd.read_csv(labels_csv)
+
+        # Create label encoding
+        unique_labels = sorted(labels_df["label"].unique())
+        self.label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
+        self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
+        self.num_classes = len(unique_labels)
+
+        # Filter out shreks if requested
+        exclude_set = set()
+        if (
+            exclude_shreks
+            and classification_json
+            and os.path.exists(classification_json)
+        ):
+            with open(classification_json, "r") as f:
+                classification = json.load(f)
+            exclude_set = set(classification.get("shreks", []))
+            print(f"Excluding {len(exclude_set)} shrek images from dataset")
+
+        # Build filtered samples list
+        self.samples = []
+        for _, row in labels_df.iterrows():
+            filename = row["sample_index"]
+            if filename not in exclude_set:
+                img_path = os.path.join(data_dir, filename)
+                if os.path.exists(img_path):
+                    label_idx = self.label_to_idx[row["label"]]
+                    self.samples.append((img_path, label_idx))
+
+        print(
+            f"Dataset created with {len(self.samples)} samples ({self.num_classes} classes)"
+        )
+        print(f"Classes: {self.label_to_idx}")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        img_path, label = self.samples[idx]
+
+        # Load image with OpenCV (BGR) and convert to RGB
+        image = cv2.imread(img_path)
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+        # Apply transforms
+        if self.transform:
+            transformed = self.transform(image=image)
+            image = transformed["image"]
+
+        return image, label
+
+    @property
+    def targets(self):
+        """Return list of all labels for stratified splitting"""
+        return [label for _, label in self.samples]
+
+
+# =============================================================================
+# Transform Definitions
+# =============================================================================
+
+
+def get_train_transforms(img_size: int = 512, mean: list = None, std: list = None):
+    """
+    Get Albumentations transforms for training set with augmentation.
+
+    Args:
+        img_size: Target image size (square)
+        mean: RGB channel means for normalization (default: ImageNet values)
+        std: RGB channel stds for normalization (default: ImageNet values)
+    """
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
+    if std is None:
+        std = [0.229, 0.224, 0.225]  # ImageNet defaults
+
+    return A.Compose(
+        [
+            # Resize and crop
+            A.LongestMaxSize(max_size=img_size + 32),
+            A.RandomCrop(height=img_size, width=img_size),
+            # Geometric augmentations
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.RandomRotate90(p=0.5),
+            A.ShiftScaleRotate(
+                shift_limit=0.1, scale_limit=0.15, rotate_limit=15, p=0.5
+            ),
+            # Color augmentations
+            A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1, p=0.5),
+            A.GaussNoise(var_limit=(10.0, 50.0), p=0.3),
+            A.GaussianBlur(blur_limit=(3, 5), p=0.2),
+            # Normalize and convert to tensor
+            A.Normalize(mean=mean, std=std),
+            ToTensorV2(),
+        ]
+    )
+
+
+def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None):
+    """
+    Get Albumentations transforms for validation/test set (no augmentation).
+
+    Args:
+        img_size: Target image size (square)
+        mean: RGB channel means for normalization (default: ImageNet values)
+        std: RGB channel stds for normalization (default: ImageNet values)
+    """
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
+    if std is None:
+        std = [0.229, 0.224, 0.225]  # ImageNet defaults
+
+    return A.Compose(
+        [
+            # Resize to fixed size (center crop approach)
+            A.LongestMaxSize(max_size=img_size),
+            A.PadIfNeeded(
+                min_height=img_size,
+                min_width=img_size,
+                border_mode=cv2.BORDER_CONSTANT,
+                value=0,
+            ),
+            A.CenterCrop(height=img_size, width=img_size),
+            # Normalize and convert to tensor
+            A.Normalize(mean=mean, std=std),
+            ToTensorV2(),
+        ]
+    )
+
+
+# =============================================================================
+# Main Pipeline Function
+# =============================================================================
+
+
+def prepare_dataloaders(
+    data_dir: str = "data",
+    classification_json: str = "manual_fix_classification_report.json",
+    img_size: int = 512,
+    batch_size: int = 16,
+    val_split: float = 0.2,
+    exclude_shreks: bool = True,
+    mean: list = None,
+    std: list = None,
+    seed: int = 42,
+):
+    """
+    Complete data pipeline that:
+    1. Removes shreks from training set based on classification JSON
+    2. Creates train/val split with stratification
+    3. Applies appropriate transforms (augmentation for train, none for val)
+    4. Returns DataLoaders ready for training
+
+    Args:
+        data_dir: Root data directory containing train_data/, train_labels.csv
+        classification_json: Path to JSON with shrek/blob/clean classification
+        img_size: Target image size for the model
+        batch_size: Batch size for DataLoaders
+        val_split: Fraction of data to use for validation
+        exclude_shreks: Whether to exclude shrek images
+        mean: RGB means for normalization (computed from your dataset)
+        std: RGB stds for normalization (computed from your dataset)
+        seed: Random seed for reproducibility
+
+    Returns:
+        train_loader, val_loader, dataset_info (dict with class mappings etc.)
+    """
+    # torch.manual_seed(seed)
+    # np.random.seed(seed)
+
+    train_data_path = os.path.join(data_dir, "train_data")
+    labels_csv_path = os.path.join(data_dir, "train_labels.csv")
+
+    # Create full dataset (without transforms initially for splitting)
+    full_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=None,  # No transform yet
+        exclude_shreks=exclude_shreks,
+    )
+
+    # Stratified split
+    targets = full_dataset.targets
+    indices = list(range(len(full_dataset)))
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
+    train_idx, val_idx = next(sss.split(indices, targets))
+
+    # Get transforms
+    train_transform = get_train_transforms(img_size=img_size, mean=mean, std=std)
+    val_transform = get_val_transforms(img_size=img_size, mean=mean, std=std)
+
+    # Create separate datasets with appropriate transforms
+    train_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=train_transform,
+        exclude_shreks=exclude_shreks,
+    )
+    train_subset = torch.utils.data.Subset(train_dataset, train_idx)
+
+    val_dataset = FilteredImageDataset(
+        data_dir=train_data_path,
+        labels_csv=labels_csv_path,
+        classification_json=classification_json,
+        transform=val_transform,
+        exclude_shreks=exclude_shreks,
+    )
+    val_subset = torch.utils.data.Subset(val_dataset, val_idx)
+
+    # Create DataLoaders
+    train_loader = make_loader(
+        train_subset, batch_size=batch_size, shuffle=True, drop_last=True
+    )
+    val_loader = make_loader(
+        val_subset, batch_size=batch_size, shuffle=False, drop_last=False
+    )
+
+    # Dataset info
+    dataset_info = {
+        "num_classes": full_dataset.num_classes,
+        "label_to_idx": full_dataset.label_to_idx,
+        "idx_to_label": full_dataset.idx_to_label,
+        "train_size": len(train_idx),
+        "val_size": len(val_idx),
+        "img_size": img_size,
+    }
+
+    print("\n=== DataLoaders Ready ===")
+    print(f"Train: {len(train_idx)} samples, Val: {len(val_idx)} samples")
+    print(f"Batch size: {batch_size}, Image size: {img_size}x{img_size}")
+
+    return train_loader, val_loader, dataset_info
