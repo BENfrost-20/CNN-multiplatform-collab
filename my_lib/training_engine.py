@@ -232,9 +232,8 @@ def fit(
             if is_improvement:
                 best_metric = current_metric
                 best_epoch = epoch
-                torch.save(
-                    model.state_dict(), "models/" + experiment_name + "_model.pt"
-                )
+                # Save state dict for quick restore during training
+                torch.save(model.state_dict(), "models/" + experiment_name + "_best.pt")
                 patience_counter = 0
             else:
                 patience_counter += 1
@@ -244,14 +243,12 @@ def fit(
 
     # Restore best model weights if early stopping was used
     if restore_best_weights and patience > 0:
-        model.load_state_dict(torch.load("models/" + experiment_name + "_model.pt"))
+        model.load_state_dict(
+            torch.load("models/" + experiment_name + "_best.pt", weights_only=True)
+        )
         print(
             f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
         )
-
-    # Save final model if no early stopping
-    if patience == 0:
-        torch.save(model.state_dict(), "models/" + experiment_name + "_model.pt")
 
     # Close TensorBoard writer
     if writer is not None:
@@ -275,7 +272,7 @@ def run_experiment(
     freeze_backbone: bool = False,
     dropout: float = 0.0,
     # Training parameters
-    epochs: int = 10,
+    epochs: int = 5,
     lr: float = 1e-4,
     weight_decay: float = 1e-4,
     l1_lambda: float = 0.0,
@@ -421,7 +418,236 @@ def run_experiment(
     best_val_f1 = max(history["val_f1"])
     best_epoch = history["val_f1"].index(best_val_f1) + 1
     print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
-    print(f"Model saved to: models/{experiment_name}_model.pt")
+
+    # Save the model using the AbstractCNN method (includes config for loading)
+    checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
+    model.save_checkpoint(
+        checkpoint_path,
+        extra_stats={
+            "history": history,
+            "best_val_f1": best_val_f1,
+            "best_epoch": best_epoch,
+            "idx_to_label": dataset_info["idx_to_label"],
+            "label_to_idx": dataset_info["label_to_idx"],
+        },
+    )
     print(f"TensorBoard logs: runs/{experiment_name}")
 
     return model, history, dataset_info
+
+
+# =============================================================================
+# Test Dataset for Inference
+# =============================================================================
+
+
+class TestDataset(torch.utils.data.Dataset):
+    """
+    Simple dataset for test images (no labels).
+    Applies the same preprocessing as validation.
+    """
+
+    def __init__(self, test_dir: str, transform=None):
+        """
+        Args:
+            test_dir: Path to the folder containing test images
+            transform: Albumentations transform to apply
+        """
+        import cv2
+
+        self.test_dir = test_dir
+        self.transform = transform
+        self.cv2 = cv2
+
+        # Get all image files (exclude masks)
+        self.image_files = sorted(
+            [
+                f
+                for f in os.listdir(test_dir)
+                if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                and not f.lower().startswith("mask")
+            ]
+        )
+
+        print(f"Test dataset created with {len(self.image_files)} images")
+
+    def __len__(self):
+        return len(self.image_files)
+
+    def __getitem__(self, idx):
+        filename = self.image_files[idx]
+        img_path = os.path.join(self.test_dir, filename)
+
+        # Load image with OpenCV (BGR)
+        image = self.cv2.imread(img_path)
+
+        # Remove black borders (same as training)
+        image = self._crop_black_borders(image, tol=10)
+
+        # Convert to RGB
+        image = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
+
+        # Apply transforms
+        if self.transform:
+            transformed = self.transform(image=image)
+            image = transformed["image"]
+
+        return image, filename
+
+    def _crop_black_borders(self, img, tol=10):
+        """Removes black padding by finding the bounding box of non-black pixels."""
+        if img is None:
+            return img
+
+        gray = self.cv2.cvtColor(img, self.cv2.COLOR_BGR2GRAY)
+        _, mask = self.cv2.threshold(gray, tol, 255, self.cv2.THRESH_BINARY)
+        contours, _ = self.cv2.findContours(
+            mask, self.cv2.RETR_EXTERNAL, self.cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        if contours:
+            c = max(contours, key=self.cv2.contourArea)
+            x, y, w, h = self.cv2.boundingRect(c)
+            if w > 50 and h > 50:
+                return img[y : y + h, x : x + w]
+
+        return img
+
+
+# =============================================================================
+# Inference Function
+# =============================================================================
+
+
+def run_inference(
+    checkpoint_path: str,
+    test_dir: str = "data/test_data",
+    output_csv: str = "predictions.csv",
+    img_size: int = 224,
+    batch_size: int = 32,
+    device: str = None,
+):
+    """
+    Load a trained model and run inference on the test set.
+
+    This function:
+    1. Loads the model from a checkpoint
+    2. Creates a test dataloader with validation transforms
+    3. Runs inference on all test images
+    4. Saves predictions to a CSV file
+
+    Args:
+        checkpoint_path: Path to the saved model checkpoint (.pt file)
+        test_dir: Path to the test images directory
+        output_csv: Path to save the predictions CSV
+        img_size: Image size (should match training)
+        batch_size: Batch size for inference
+        device: Device to use ('cuda' or 'cpu', auto-detected if None)
+
+    Returns:
+        pandas DataFrame with predictions
+    """
+    import pandas as pd
+
+    from my_lib.data_module import get_val_transforms
+
+    print("=" * 60)
+    print("INFERENCE")
+    print("=" * 60)
+
+    # =========================================================================
+    # 1. Setup Device
+    # =========================================================================
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+    print(f"Device: {device}")
+
+    # =========================================================================
+    # 2. Load Model from Checkpoint
+    # =========================================================================
+    print(f"\nLoading model from: {checkpoint_path}")
+    model, stats = ResNet18.load_from_checkpoint(checkpoint_path, map_location=device)
+    model.to(device)
+    model.eval()
+
+    # Get class mapping from config or stats
+    idx_to_label = stats.get("idx_to_label", None)
+    if idx_to_label is None:
+        # Default mapping if not saved
+        idx_to_label = {
+            0: "HER2(+)",
+            1: "Luminal A",
+            2: "Luminal B",
+            3: "Triple negative",
+        }
+    # Convert string keys to int if needed
+    if isinstance(list(idx_to_label.keys())[0], str):
+        idx_to_label = {int(k): v for k, v in idx_to_label.items()}
+
+    print("Model loaded successfully")
+    print(f"Class mapping: {idx_to_label}")
+
+    # =========================================================================
+    # 3. Create Test DataLoader
+    # =========================================================================
+    print(f"\nLoading test data from: {test_dir}")
+    transform = get_val_transforms(img_size=img_size)
+    test_dataset = TestDataset(test_dir=test_dir, transform=transform)
+
+    test_loader = torch.utils.data.DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=4,
+        pin_memory=True,
+    )
+
+    # =========================================================================
+    # 4. Run Inference
+    # =========================================================================
+    print(f"\nRunning inference on {len(test_dataset)} images...")
+
+    all_filenames = []
+    all_predictions = []
+
+    with torch.no_grad():
+        for images, filenames in test_loader:
+            images = images.to(device)
+
+            # Forward pass
+            with torch.amp.autocast(
+                device_type=device.type, enabled=(device.type == "cuda")
+            ):
+                logits = model(images)
+
+            # Get predictions
+            predictions = logits.argmax(dim=1).cpu().numpy()
+
+            all_filenames.extend(filenames)
+            all_predictions.extend(predictions)
+
+    # =========================================================================
+    # 5. Create and Save CSV
+    # =========================================================================
+    # Convert predictions to labels
+    predicted_labels = [idx_to_label[pred] for pred in all_predictions]
+
+    # Create DataFrame
+    df = pd.DataFrame({"sample_index": all_filenames, "label": predicted_labels})
+
+    # Sort by sample_index to ensure consistent ordering
+    df = df.sort_values("sample_index").reset_index(drop=True)
+
+    # Save to CSV
+    df.to_csv(output_csv, index=False)
+
+    print(f"\n{'=' * 60}")
+    print("INFERENCE COMPLETE")
+    print(f"{'=' * 60}")
+    print(f"Predictions saved to: {output_csv}")
+    print(f"Total samples: {len(df)}")
+    print("\nLabel distribution:")
+    print(df["label"].value_counts())
+
+    return df
