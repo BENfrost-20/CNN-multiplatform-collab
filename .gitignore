@@ -5,3 +5,5 @@ AN2DL-I-Fantastici-4-Part-2
 my_lib.egg-info/
 data/*
 *.pyc
+dataset_grids
+dataloader*.png
