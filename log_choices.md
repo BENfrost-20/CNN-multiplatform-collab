@@ -37,6 +37,7 @@ Caccole / Spots,Critical (Bias),Augment. Do not obfuscate. Synthetically add sim
 Black Padding,Medium (Resolution),Crop. Write a script to crop to the non-black content before training.
 Self-Copies,High (Confusion),Crop/Delete. The model cannot handle multi-scale duplicates effectively.
 Gradients,Medium (Bias),Augment. Use heavy brightness/contrast and histogram equalization augmentations.
+Overlapped images with masks. Masks have same size as images but they also contain caccole.
 
 # TODO:
 
