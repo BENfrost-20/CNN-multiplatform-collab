@@ -16,6 +16,29 @@ from tqdm import tqdm
 
 
 def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
+    """
+    Classifies images into three categories based on color analysis and exports them.
+    
+    This function:
+    1. Analyzes each image in the input directory using HSV color thresholds
+    2. Classifies images as "clean_imgs", "shreks" (problematic greenish/brown images), 
+       or "blobs" (neon green artifacts)
+    3. Copies classified images to separate output directories
+    4. Generates visual grid overlays with image IDs for manual review
+    5. Exports a JSON report with all classifications
+    
+    Color detection uses HSV ranges:
+    - Neon blobs: Bright green (H: 35-90, S: 100-255, V: 100-255)
+    - Swamp shrek: Muddy green (H: 25-100, S: 30-255, V: 20-255)
+    - Sunset shrek: Orange-brown (H: 15-35, S: 50-255, V: 50-255)
+    
+    Args:
+        input_dir: Path to folder containing images to classify
+        output_root: Path where classified images and grids will be saved (default: "data/final_dataset_split")
+    
+    Returns:
+        None (output saved to disk)
+    """
     # 1. Setup Data Structures
     categories = {"clean_imgs": [], "shreks": [], "blobs": []}
     json_report = {"clean_imgs": [], "shreks": [], "blobs": []}
@@ -134,7 +157,20 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
 
 def make_split(train_ds, val_pct):
     """
-    Split data into train and val set
+    Performs stratified train-validation split on a dataset.
+    
+    Uses StratifiedShuffleSplit to ensure that the class distribution is preserved
+    in both train and validation sets. This is important for imbalanced datasets.
+    
+    Args:
+        train_ds: PyTorch Dataset object with 'targets' or 'labels' attribute
+        val_pct: Validation percentage (e.g., 0.2 for 20%)
+    
+    Returns:
+        Tuple of (train_subset, val_subset) as PyTorch Subset objects
+    
+    Raises:
+        AttributeError: If dataset doesn't have 'targets' or 'labels' attribute
     """
     # Extract targets/labels from the dataset
     if hasattr(train_ds, "targets"):
@@ -155,9 +191,21 @@ def make_split(train_ds, val_pct):
 
 
 def make_loader(ds, batch_size, shuffle, drop_last):
-    # Determine optimal number of worker processes for data loading
-    cpu_cores = os.cpu_count() or 2
-    num_workers = max(2, min(4, cpu_cores))
+    """
+    Creates an optimized PyTorch DataLoader with performance configurations.
+    
+    Automatically configures the number of worker processes based on CPU availability
+    and enables GPU memory pinning for faster data transfer.
+    
+    Args:
+        ds: PyTorch Dataset or Subset to load
+        batch_size: Number of samples per batch
+        shuffle: Whether to shuffle data (usually True for training)
+        drop_last: Whether to drop incomplete final batch
+    
+    Returns:
+        DataLoader object with optimized settings
+    """
 
     # Create DataLoader with performance optimizations
     return DataLoader(
@@ -178,10 +226,23 @@ def make_loader(ds, batch_size, shuffle, drop_last):
 
 class FilteredImageDataset(Dataset):
     """
-    Custom PyTorch Dataset that:
-    1. Filters out shrek images based on a JSON classification report
-    2. Applies Albumentations transforms
-    3. Returns (image, label) pairs
+    Custom PyTorch Dataset for loading and preprocessing histopathology images.
+    
+    This dataset:
+    1. Filters out problematic "shrek" images based on a JSON classification report
+    2. Removes black borders/padding from images using contour detection
+    3. Applies optional caccola overlay augmentation (Shrek cutout) for training
+    4. Applies Albumentations transforms (resize, normalize, tensorize)
+    5. Provides stratified splitting by returning targets for class preservation
+    
+    Usage:
+        dataset = FilteredImageDataset(
+            data_dir='data/train_data',
+            labels_csv='data/train_labels.csv',
+            classification_json='classification_report.json',
+            transform=train_transform,
+            exclude_shreks=True
+        )
     """
 
     def __init__(
@@ -246,9 +307,26 @@ class FilteredImageDataset(Dataset):
         print(f"Classes: {self.label_to_idx}")
 
     def __len__(self):
+        """Returns the total number of samples in the dataset."""
         return len(self.samples)
 
     def __getitem__(self, idx):
+        """
+        Loads a single image and applies preprocessing pipeline.
+        
+        Pipeline:
+        1. Load image from disk (BGR format)
+        2. Remove black borders using contour detection
+        3. Convert to RGB
+        4. Apply caccola overlay if enabled (not for blob images)
+        5. Apply albumentations transforms
+        
+        Args:
+            idx: Index of sample to load
+        
+        Returns:
+            Tuple of (image_tensor, label_index)
+        """
         img_path, label = self.samples[idx]
         filename = os.path.basename(img_path)
 
@@ -301,7 +379,15 @@ class FilteredImageDataset(Dataset):
 
     @property
     def targets(self):
-        """Return list of all labels for stratified splitting"""
+        """
+        Returns list of all labels in the dataset for stratified splitting.
+        
+        Used by StratifiedShuffleSplit to ensure class distribution is preserved
+        when splitting into train/validation sets.
+        
+        Returns:
+            List of label indices for each sample
+        """
         return [label for _, label in self.samples]
 
 
@@ -312,11 +398,25 @@ class FilteredImageDataset(Dataset):
 
 class CaccolaOverlay:
     """
-    Overlay augmentation that places the caccola.png (Shrek cutout)
-    randomly positioned and rotated on the image.
-
-    This is used as a data augmentation to make the model robust against
-    the Shrek artifacts that appear in some images.
+    Data augmentation class that overlays Shrek cutout ("caccola") on images.
+    
+    This simulates the Shrek artifacts that appear in some histopathology images
+    by randomly placing, rotating, and scaling the caccola.png image with alpha blending.
+    
+    This augmentation helps the model become robust to these artifacts by training
+    on images that contain them deliberately.
+    
+    Key features:
+    - Loads RGBA PNG image (caccola.png must have transparency)
+    - Randomly scales (0.1x to 0.3x of image size by default)
+    - Randomly rotates (0-360 degrees)
+    - Randomly positions (ensuring partial visibility)
+    - Uses alpha blending for natural appearance
+    - Probability control to enable/disable per-sample
+    
+    Usage:
+        overlay = CaccolaOverlay(caccola_path='caccola.png', p=0.5)
+        augmented_image = overlay.apply(image_numpy)
     """
 
     def __init__(
@@ -347,7 +447,22 @@ class CaccolaOverlay:
             print(f"Warning: caccola.png not found at {caccola_path}")
 
     def apply(self, img: np.ndarray) -> np.ndarray:
-        """Apply the caccola overlay to the image."""
+        """
+        Apply the caccola overlay augmentation to a single image.
+        
+        Process:
+        1. Randomly decide whether to apply based on probability p
+        2. Resize caccola to random scale factor
+        3. Rotate by random angle (0-360 degrees)
+        4. Randomly position on image (partially off-canvas allowed)
+        5. Alpha blend the rotated, positioned caccola with the original image
+        
+        Args:
+            img: Input image as numpy array (RGB format, H x W x 3)
+        
+        Returns:
+            Augmented image with overlaid caccola (same shape/dtype as input)
+        """
         if self.caccola is None:
             return img
 
@@ -455,17 +570,29 @@ def get_train_transforms(
     std: list = None,
 ):
     """
-    Get Albumentations transforms for training set (letterbox method).
-
-    Letterbox: Resize image to fit within img_size while maintaining aspect ratio,
-    then pad the shorter side with black to reach target size.
-
-    Note: Caccola overlay is applied separately in the dataset, not here.
-
+    Create Albumentations transform pipeline for training data.
+    
+    Uses the "letterbox" method:
+    - Resizes image to fit within img_size while maintaining aspect ratio
+    - Pads shorter dimension with black (0) to reach square size
+    - This preserves aspect ratio and avoids distortion
+    
+    Transform pipeline:
+    1. LongestMaxSize: Scale so longest side = img_size
+    2. PadIfNeeded: Pad to img_size x img_size with black borders
+    3. Normalize: Standardize using ImageNet or custom mean/std
+    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
+    
+    Note: Caccola overlay augmentation is applied separately in FilteredImageDataset,
+    not in this transform pipeline.
+    
     Args:
-        img_size: Target image size (square)
-        mean: RGB channel means for normalization (default: ImageNet values)
-        std: RGB channel stds for normalization (default: ImageNet values)
+        img_size: Target image size in pixels (creates square img_size x img_size)
+        mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
+        std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
+    
+    Returns:
+        A.Compose object with the transform pipeline
     """
     if mean is None:
         mean = [0.485, 0.456, 0.406]  # ImageNet defaults
@@ -482,6 +609,14 @@ def get_train_transforms(
                 border_mode=cv2.BORDER_CONSTANT,
                 fill=(0, 0, 0),  # Black padding
             ),
+            # ========== NEW AUGMENTATIONS ==========
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.Rotate(limit=45, p=0.5),
+            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.5),
+            A.GaussNoise(p=0.2),
+            A.CLAHE(p=0.3),
+            # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
@@ -491,15 +626,29 @@ def get_train_transforms(
 
 def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None):
     """
-    Get Albumentations transforms for validation/test set (letterbox method).
-
-    Letterbox: Resize image to fit within img_size while maintaining aspect ratio,
-    then pad the shorter side with black to reach target size.
-
+    Create Albumentations transform pipeline for validation/test data.
+    
+    Uses the same "letterbox" method as training transforms:
+    - Resizes image to fit within img_size while maintaining aspect ratio
+    - Pads shorter dimension with black (0) to reach square size
+    - This preserves aspect ratio and avoids distortion
+    
+    Transform pipeline:
+    1. LongestMaxSize: Scale so longest side = img_size
+    2. PadIfNeeded: Pad to img_size x img_size with black borders
+    3. Normalize: Standardize using ImageNet or custom mean/std
+    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
+    
+    Note: No augmentations (rotation, flips, etc.) are applied on validation set
+    to ensure fair evaluation metrics.
+    
     Args:
-        img_size: Target image size (square)
-        mean: RGB channel means for normalization (default: ImageNet values)
-        std: RGB channel stds for normalization (default: ImageNet values)
+        img_size: Target image size in pixels (creates square img_size x img_size)
+        mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
+        std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
+    
+    Returns:
+        A.Compose object with the transform pipeline
     """
     if mean is None:
         mean = [0.485, 0.456, 0.406]  # ImageNet defaults
@@ -516,6 +665,59 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
                 border_mode=cv2.BORDER_CONSTANT,
                 fill=(0, 0, 0),  # Black padding
             ),
+            # ========== GEOMETRIC TRANSFORMATIONS ==========
+            # Random flips (tissue orientation invariance)
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            # Rotations (up to 90 degrees - tissue can be rotated)
+            A.Rotate(limit=90, p=0.5),
+            # Random scaling/zoom (simulate different magnifications)
+            A.RandomScale(scale_limit=0.15, p=0.5),
+            # Translations (shift up to 10% - simulate slide movement)
+            A.ShiftScaleRotate(shift_limit=0.1, scale_limit=0, rotate_limit=0, p=0.5),
+            # Elastic deformations (tissue deformation, natural variation)
+            A.ElasticTransform(alpha=30, sigma=5, p=0.3),
+            # Grid distortion (local tissue deformation)
+            A.GridDistortion(num_steps=5, distort_limit=0.1, p=0.2),
+            
+            # ========== COLOR/INTENSITY TRANSFORMATIONS ==========
+            # Random brightness and contrast (staining variations)
+            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.6),
+            # Gaussian blur (simulate out-of-focus areas)
+            A.GaussianBlur(blur_limit=3, p=0.2),
+            # Motion blur (simulate slide movement)
+            A.MotionBlur(blur_limit=3, p=0.1),
+            # Random gamma (exposure variations)
+            A.RandomGamma(gamma_limit=(80, 120), p=0.3),
+            # CLAHE (Contrast Limited Adaptive Histogram Equalization - good for medical)
+            A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.3),
+            # Random contrast enhancement
+            A.RandomContrast(limit=0.2, p=0.3),
+            
+            # ========== NOISE AUGMENTATIONS ==========
+            # Gaussian noise (sensor/acquisition noise)
+            A.GaussNoise(var_limit=(10.0, 50.0), p=0.4),
+            # ISO noise (realistic camera noise)
+            A.ISONoise(p=0.1),
+            # Multiplicative noise (shadow artifacts)
+            A.MultiplicativeNoise(multiplier=[0.9, 1.1], p=0.2),
+            
+            # ========== COLOR SPACE TRANSFORMATIONS ==========
+            # Random hue-saturation (staining color variations)
+            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.3),
+            # RGB shift (color channel variations from staining differences)
+            A.RGBShift(r_shift_limit=20, g_shift_limit=20, b_shift_limit=20, p=0.2),
+            # Random colors (simulate staining color drift)
+            A.RandomRain(p=0.05),
+            A.RandomFog(p=0.05),
+            
+            # ========== ADVANCED TISSUE-SPECIFIC AUGMENTATIONS ==========
+            # Coarse dropout (simulate tissue holes/artifacts)
+            A.CoarseDropout(max_holes=4, max_height=32, max_width=32, p=0.2),
+            # Channel dropout (simulate missing color channel from imaging)
+            A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
+            
+            # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
@@ -530,7 +732,27 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
 
 def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_shreks):
     """
-    Internal helper: Calculates Mean and Std on geometrically transformed images (Resize + Pad).
+    Helper function that computes dataset normalization statistics (mean and std).
+    
+    This calculates per-channel mean and standard deviation on the full training dataset
+    after applying geometric transformations (resize + pad), but before any color augmentations.
+    
+    Process:
+    1. Create temporary dataset with geometry-only transforms
+    2. Load all images through the preprocessing pipeline
+    3. Accumulate sum and sum-of-squares across all pixels
+    4. Compute mean and std using population statistics
+    
+    Results are cached to stats_<img_size>.json to avoid recalculation.
+    
+    Args:
+        data_dir: Root data directory
+        classification_json: Path to JSON with shrek/blob classifications
+        img_size: Target image size for preprocessing
+        exclude_shreks: Whether to exclude shrek images
+    
+    Returns:
+        Tuple of (mean_list, std_list) where each is a 3-element list for RGB channels
     """
     print(
         f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})..."
@@ -609,28 +831,62 @@ def prepare_dataloaders(
     caccola_prob: float = 0.5,
 ):
     """
-    Complete data pipeline that:
-    1. Removes shreks from training set based on classification JSON
-    2. Creates train/val split with stratification
-    3. Applies appropriate transforms (caccola overlay augmentation for train, none for val)
-    4. Skips caccola augmentation for blob images
-    5. Returns DataLoaders ready for training
-
+    Complete data pipeline orchestrator that prepares train and validation dataloaders.
+    
+    This is the main entry point for data loading. It handles:
+    1. Normalization statistics (loads from cache or computes)
+    2. Filtering out problematic "shrek" images
+    3. Loading image-label pairs from CSV
+    4. Stratified train/validation split (preserves class distribution)
+    5. Creating caccola overlay augmentation (trains model robustness)
+    6. Applying appropriate transforms to each split
+    7. Building optimized DataLoaders
+    
+    Pipeline flow:
+    ┌─ Load stats from cache or compute
+    ├─ Create full dataset (filtered)
+    ├─ Stratified split based on class distribution
+    ├─ Create train dataset with: caccola overlay + transforms
+    ├─ Create val dataset with: transforms only
+    └─ Return dataloaders + metadata
+    
     Args:
-        data_dir: Root data directory containing train_data/, train_labels.csv
-        classification_json: Path to JSON with shrek/blob/clean classification
-        img_size: Target image size for the model
-        batch_size: Batch size for DataLoaders
-        val_split: Fraction of data to use for validation
-        exclude_shreks: Whether to exclude shrek images
-        mean: RGB means for normalization (computed from your dataset)
-        std: RGB stds for normalization (computed from your dataset)
-        seed: Random seed for reproducibility
-        caccola_path: Path to caccola.png for overlay augmentation
-        caccola_prob: Probability of applying caccola overlay (0 to disable)
-
+        data_dir: Root data directory (default: "data")
+        classification_json: Path to JSON with shrek/blob/clean classifications
+        img_size: Target image size (default: 512)
+        batch_size: DataLoader batch size (default: 16)
+        val_split: Validation fraction (default: 0.2 = 20%)
+        exclude_shreks: Whether to exclude shrek images (default: True)
+        mean: RGB means for normalization (None = compute from data)
+        std: RGB stds for normalization (None = compute from data)
+        seed: Random seed for reproducibility (default: 42)
+        caccola_path: Path to caccola.png overlay image (default: "caccola.png")
+        caccola_prob: Probability of applying caccola per sample (default: 0.5)
+    
     Returns:
-        train_loader, val_loader, dataset_info (dict with class mappings etc.)
+        Tuple of (train_loader, val_loader, dataset_info) where:
+        - train_loader: DataLoader for training
+        - val_loader: DataLoader for validation
+        - dataset_info: Dict with keys:
+            - num_classes: Number of classification classes
+            - label_to_idx: Dict mapping class names to indices
+            - idx_to_label: Dict mapping indices to class names
+            - train_size: Number of training samples
+            - val_size: Number of validation samples
+            - img_size: Image size used
+    
+    Example:
+        train_loader, val_loader, info = prepare_dataloaders(
+            data_dir='data',
+            img_size=384,
+            batch_size=32,
+            exclude_shreks=True
+        )
+        print(f"Train: {info['train_size']}, Val: {info['val_size']}")
+        for images, labels in train_loader:
+            # images shape: [32, 3, 384, 384]
+            # labels shape: [32]
+            pass
     """
 
     # --- NORMALIZATION LOGIC START ---

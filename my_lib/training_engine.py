@@ -493,7 +493,23 @@ def _log_experiment_to_csv(
 ):
     """
     Log experiment hyperparameters, model parameters, and results to a CSV file.
-    Appends to existing file or creates new one with headers.
+    
+    This function maintains an experiment log where each row represents one training run.
+    It automatically handles:
+    1. Creating new CSV with headers if it doesn't exist
+    2. Appending new experiments to existing logs
+    3. Adding new hyperparameter/model columns if they appear for the first time
+    4. Preserving all existing data when new columns are added
+    
+    Args:
+        hyperparams: Dictionary of training hyperparameters
+        model_params: Dictionary of model configuration parameters
+        best_val_f1: Best validation F1 score achieved
+        best_epoch: Epoch number where best F1 was achieved
+        csv_path: Path to save/append experiment log (default: "experiment_log.csv")
+    
+    Returns:
+        None (output saved to CSV file)
     """
     import csv
     from datetime import datetime
@@ -560,8 +576,16 @@ def _log_experiment_to_csv(
 
 class TestDataset(torch.utils.data.Dataset):
     """
-    Simple dataset for test images (no labels).
-    Applies the same preprocessing as validation.
+    PyTorch Dataset for loading test images without labels.
+    
+    Designed for inference on unlabeled test sets. Applies the same preprocessing
+    pipeline as validation data:
+    1. Loads image from disk
+    2. Removes black borders using contour detection
+    3. Converts BGR to RGB
+    4. Applies validation transforms (resize, normalize, tensorize)
+    
+    Returns tuples of (image_tensor, filename) for easy prediction logging.
     """
 
     def __init__(self, test_dir: str, transform=None):
@@ -589,9 +613,19 @@ class TestDataset(torch.utils.data.Dataset):
         print(f"Test dataset created with {len(self.image_files)} images")
 
     def __len__(self):
+        """Returns the total number of test images in the dataset."""
         return len(self.image_files)
 
     def __getitem__(self, idx):
+        """
+        Load and preprocess a single test image.
+        
+        Args:
+            idx: Index of image to load
+        
+        Returns:
+            Tuple of (image_tensor, filename) for logging predictions
+        """
         filename = self.image_files[idx]
         img_path = os.path.join(self.test_dir, filename)
 
@@ -612,7 +646,19 @@ class TestDataset(torch.utils.data.Dataset):
         return image, filename
 
     def _crop_black_borders(self, img, tol=10):
-        """Removes black padding by finding the bounding box of non-black pixels."""
+        """
+        Remove black padding/borders from image using contour detection.
+        
+        Finds the bounding box of non-black pixels and crops the image.
+        Used to clean up images that have black padding from preprocessing.
+        
+        Args:
+            img: Input image (BGR format)
+            tol: Tolerance threshold for black color (0-255)
+        
+        Returns:
+            Cropped image or original if no valid crop found
+        """
         if img is None:
             return img
 
