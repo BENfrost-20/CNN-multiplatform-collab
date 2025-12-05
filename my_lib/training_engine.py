@@ -358,8 +358,6 @@ def run_experiment(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"Using device: {device}")
         torch.cuda.empty_cache()
-        gc.collect()
-        print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
         print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
