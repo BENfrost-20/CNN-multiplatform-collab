@@ -1,3 +1,4 @@
+import gc
 import os
 
 import numpy as np
@@ -12,8 +13,8 @@ except (ImportError, AttributeError):
     TENSORBOARD_AVAILABLE = False
     SummaryWriter = None
 
-from my_lib.data_module import prepare_dataloaders
-from my_lib.model import ResNet18
+from my_lib.data_module import prepare_tiled_dataloaders
+from my_lib.model import PhikonABMIL
 from my_lib.utils import log_metrics_to_tensorboard
 
 
@@ -294,17 +295,17 @@ def run_experiment(
     model_params_dict: dict = None,
 ):
     """
-    Complete training pipeline for ResNet18: load data, train model, log metrics, save best model.
+    Complete training pipeline for PhikonABMIL: load tiled data, train model, log metrics, save best model.
 
     Args:
         hyperparams_dict: Dictionary containing training hyperparameters:
-            - experiment_name (str): Name for the experiment (default: "resnet18_baseline")
+            - experiment_name (str): Name for the experiment (default: "phikon_abmil")
             - data_dir (str): Root data directory (default: "data")
             - classification_json (str): Path to JSON with shrek/blob classification
-            - img_size (int): Input image size (default: 224)
-            - batch_size (int): Training batch size (default: 32)
+            - tile_size (int): Tile size for Phikon-v2 (default: 224)
+            - half_step (bool): Use 50% overlapping tiles (default: False)
+            - batch_size (int): Training batch size (default: 1, recommended for MIL)
             - val_split (float): Fraction for validation set (default: 0.2)
-            - caccola_prob (float): Probability of caccola overlay augmentation (default: 0.0)
             - epochs (int): Maximum training epochs (default: 5)
             - lr (float): Learning rate (default: 1e-4)
             - weight_decay (float): AdamW weight decay (default: 1e-4)
@@ -315,24 +316,25 @@ def run_experiment(
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
 
-        model_params_dict: Dictionary containing model constructor parameters:
+        model_params_dict: Dictionary containing PhikonABMIL constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
-            - pretrained (bool): Use ImageNet pretrained weights (default: True)
-            - freeze_backbone (bool): Freeze ResNet backbone (default: False)
-            - dropout (float): Dropout rate before classifier (default: 0.0)
+            - attention_hidden_dim (int): Hidden dimension for attention (default: 256)
+            - classifier_hidden_dim (int): Hidden dimension for classifier (default: 256)
+            - dropout (float): Dropout rate (default: 0.25)
+            - freeze_backbone (bool): Freeze Phikon-v2 backbone (default: True)
 
     Returns:
         tuple: (trained_model, training_history, dataset_info)
     """
     # Set defaults for hyperparams_dict
     default_hyperparams = {
-        "experiment_name": "resnet18_baseline",
+        "experiment_name": "phikon_abmil",
         "data_dir": "data",
         "classification_json": "manual_fix_classification_report.json",
-        "img_size": 224,
-        "batch_size": 32,
+        "tile_size": 224,
+        "half_step": False,
+        "batch_size": 1,  # MIL typically uses batch_size=1
         "val_split": 0.2,
-        "caccola_prob": 0.0,
         "epochs": 5,
         "lr": 1e-4,
         "weight_decay": 1e-4,
@@ -347,12 +349,13 @@ def run_experiment(
         hyperparams_dict = {}
     hyperparams = {**default_hyperparams, **hyperparams_dict}
 
-    # Set defaults for model_params_dict
+    # Set defaults for model_params_dict (PhikonABMIL params)
     default_model_params = {
         "num_classes": 4,
-        "pretrained": True,
-        "freeze_backbone": False,
-        "dropout": 0.0,
+        "attention_hidden_dim": 256,
+        "classifier_hidden_dim": 256,
+        "dropout": 0.25,
+        "freeze_backbone": True,
     }
     if model_params_dict is None:
         model_params_dict = {}
@@ -362,10 +365,10 @@ def run_experiment(
     experiment_name = hyperparams["experiment_name"]
     data_dir = hyperparams["data_dir"]
     classification_json = hyperparams["classification_json"]
-    img_size = hyperparams["img_size"]
+    tile_size = hyperparams["tile_size"]
+    half_step = hyperparams["half_step"]
     batch_size = hyperparams["batch_size"]
     val_split = hyperparams["val_split"]
-    caccola_prob = hyperparams["caccola_prob"]
     epochs = hyperparams["epochs"]
     lr = hyperparams["lr"]
     weight_decay = hyperparams["weight_decay"]
@@ -380,39 +383,43 @@ def run_experiment(
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-        # Device setup
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Device setup
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
         print(f"Using device: {device}")
         torch.cuda.empty_cache()
+        gc.collect()
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
         print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
     else:
         device = torch.device("cpu")
         print("Nessuna GPU disponibile. I tensori useranno la CPU.")
-        # Create models directory
-        os.makedirs("models", exist_ok=True)
+
+    # Create models directory
+    os.makedirs("models", exist_ok=True)
 
     # =========================================================================
-    # 1. Load Data
+    # 1. Load Tiled Data
     # =========================================================================
     print("\n" + "=" * 60)
-    print("LOADING DATA")
+    print("LOADING TILED DATA")
     print("=" * 60)
 
-    train_loader, val_loader, dataset_info = prepare_dataloaders(
+    train_loader, val_loader, dataset_info = prepare_tiled_dataloaders(
         data_dir=data_dir,
         classification_json=classification_json,
-        img_size=img_size,
+        tile_size=tile_size,
+        half_step=half_step,
         batch_size=batch_size,
         val_split=val_split,
         exclude_shreks=True,
         seed=seed,
-        caccola_prob=caccola_prob,
     )
 
     # =========================================================================
-    # 2. Create Model
+    # 2. Create PhikonABMIL Model
     # =========================================================================
     print("\n" + "=" * 60)
     print("CREATING MODEL")
@@ -424,22 +431,26 @@ def run_experiment(
         **model_params,
     }
 
-    model = ResNet18(model_config)
+    model = PhikonABMIL(model_config)
     model = model.to(device)
 
-    # Count parameters
+    # Count parameters (only trainable ones matter since backbone is frozen)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print("Model: ResNet18")
+    print("Model: PhikonABMIL (Phikon-v2 backbone)")
     print(f"Total parameters: {total_params:,}")
     print(f"Trainable parameters: {trainable_params:,}")
+    print(f"Backbone frozen: {model_params['freeze_backbone']}")
 
     # =========================================================================
     # 3. Setup Training Components
     # =========================================================================
     criterion = torch.nn.CrossEntropyLoss()
+
+    # Only optimize trainable parameters (attention + classifier)
+    trainable_params_list = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        trainable_params_list,
         lr=lr,
         weight_decay=weight_decay,
     )
@@ -494,7 +505,7 @@ def run_experiment(
     best_epoch = history["val_f1"].index(best_val_f1) + 1
     print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
 
-    # Save the model using the AbstractCNN method (includes config for loading)
+    # Save the model using PhikonABMIL's save_checkpoint method
     checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
     model.save_checkpoint(
         checkpoint_path,
@@ -608,116 +619,13 @@ def _log_experiment_to_csv(
 
 
 # =============================================================================
-# Test Datasets for Inference
+# Test Dataset for Inference
 # =============================================================================
-
-
-class TestDataset(torch.utils.data.Dataset):
-    """
-    PyTorch Dataset for loading test images without labels.
-
-    Designed for inference on unlabeled test sets. Applies the same preprocessing
-    pipeline as validation data:
-    1. Loads image from disk
-    2. Removes black borders using contour detection
-    3. Converts BGR to RGB
-    4. Applies validation transforms (resize, normalize, tensorize)
-
-    Returns tuples of (image_tensor, filename) for easy prediction logging.
-    """
-
-    def __init__(self, test_dir: str, transform=None):
-        """
-        Args:
-            test_dir: Path to the folder containing test images
-            transform: Albumentations transform to apply
-        """
-        import cv2
-
-        self.test_dir = test_dir
-        self.transform = transform
-        self.cv2 = cv2
-
-        # Get all image files (exclude masks)
-        self.image_files = sorted(
-            [
-                f
-                for f in os.listdir(test_dir)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
-                and not f.lower().startswith("mask")
-            ]
-        )
-
-        print(f"Test dataset created with {len(self.image_files)} images")
-
-    def __len__(self):
-        """Returns the total number of test images in the dataset."""
-        return len(self.image_files)
-
-    def __getitem__(self, idx):
-        """
-        Load and preprocess a single test image.
-
-        Args:
-            idx: Index of image to load
-
-        Returns:
-            Tuple of (image_tensor, filename) for logging predictions
-        """
-        filename = self.image_files[idx]
-        img_path = os.path.join(self.test_dir, filename)
-
-        # Load image with OpenCV (BGR)
-        image = self.cv2.imread(img_path)
-
-        # Remove black borders (same as training)
-        image = self._crop_black_borders(image, tol=10)
-
-        # Convert to RGB
-        image = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
-
-        # Apply transforms
-        if self.transform:
-            transformed = self.transform(image=image)
-            image = transformed["image"]
-
-        return image, filename
-
-    def _crop_black_borders(self, img, tol=10):
-        """
-        Remove black padding/borders from image using contour detection.
-
-        Finds the bounding box of non-black pixels and crops the image.
-        Used to clean up images that have black padding from preprocessing.
-
-        Args:
-            img: Input image (BGR format)
-            tol: Tolerance threshold for black color (0-255)
-
-        Returns:
-            Cropped image or original if no valid crop found
-        """
-        if img is None:
-            return img
-
-        gray = self.cv2.cvtColor(img, self.cv2.COLOR_BGR2GRAY)
-        _, mask = self.cv2.threshold(gray, tol, 255, self.cv2.THRESH_BINARY)
-        contours, _ = self.cv2.findContours(
-            mask, self.cv2.RETR_EXTERNAL, self.cv2.CHAIN_APPROX_SIMPLE
-        )
-
-        if contours:
-            c = max(contours, key=self.cv2.contourArea)
-            x, y, w, h = self.cv2.boundingRect(c)
-            if w > 50 and h > 50:
-                return img[y : y + h, x : x + w]
-
-        return img
 
 
 class TiledTestDataset(torch.utils.data.Dataset):
     """
-    Test dataset for MIL models (PhikonABMIL).
+    Test dataset for PhikonABMIL models.
     Returns tiled images for WSI processing.
     """
 
@@ -793,7 +701,7 @@ class TiledTestDataset(torch.utils.data.Dataset):
 
 
 # =============================================================================
-# Inference Function (supports both CNN and MIL models)
+# Inference Function for PhikonABMIL
 # =============================================================================
 
 
@@ -801,19 +709,16 @@ def run_inference(
     checkpoint_path: str,
     test_dir: str = "data/test_data",
     output_csv: str = "predictions.csv",
-    img_size: int = 224,
-    batch_size: int = 32,
     tile_size: int = 224,
     half_step: bool = False,
     device: str = None,
 ):
     """
-    Load a trained model and run inference on the test set.
-    Auto-detects model type (CNN vs MIL) from checkpoint.
+    Load a trained PhikonABMIL model and run inference on the test set.
 
     This function:
-    1. Loads the model from a checkpoint (auto-detects type)
-    2. Creates appropriate test dataloader
+    1. Loads the PhikonABMIL model from a checkpoint
+    2. Creates TiledTestDataset for tile-based inference
     3. Runs inference on all test images
     4. Saves predictions to a CSV file
 
@@ -821,18 +726,14 @@ def run_inference(
         checkpoint_path: Path to the saved model checkpoint (.pt file)
         test_dir: Path to the test images directory
         output_csv: Path to save the predictions CSV
-        img_size: Image size for CNN models (default: 224)
-        batch_size: Batch size for CNN inference (ignored for MIL)
-        tile_size: Tile size for MIL models (default: 224)
-        half_step: Use overlapping tiles for MIL (default: False)
-        device: Device to use ('cuda' or 'cpu', auto-detected if None)
+        tile_size: Tile size for Phikon-v2 (default: 224)
+        half_step: Use overlapping tiles (default: False)
+        device: Device to use ('cuda', 'mps', or 'cpu', auto-detected if None)
 
     Returns:
         pandas DataFrame with predictions
     """
     import pandas as pd
-
-    from my_lib.data_module import get_val_transforms
 
     print("=" * 60)
     print("INFERENCE")
@@ -841,41 +742,35 @@ def run_inference(
     # =========================================================================
     # 1. Setup Device
     # =========================================================================
-    # Controlla se MPS è disponibile (per Apple Silicon M1/M2/M3)
-    if torch.backends.mps.is_available():
-        device = torch.device("mps")
-        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
-    # Alternativa per GPU CUDA/AMD su Intel Mac più vecchi
-    elif torch.cuda.is_available():
-        device = torch.device("cuda")
-        print("CUDA è disponibile. I tensori useranno la GPU.")
-        torch.cuda.empty_cache()
-        gc.collect()
-        print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
+    if device is None:
+        # Auto-detect device
+        if torch.backends.mps.is_available():
+            device = torch.device("mps")
+            print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
+        elif torch.cuda.is_available():
+            device = torch.device("cuda")
+            print("CUDA è disponibile. I tensori useranno la GPU.")
+            torch.cuda.empty_cache()
+            gc.collect()
+            print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
+        else:
+            device = torch.device("cpu")
+            print("Nessuna GPU disponibile. I tensori useranno la CPU.")
     else:
-        device = torch.device("cpu")
-        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
+        # Use provided device
+        device = torch.device(device)
+        print(f"Using specified device: {device}")
 
     # =========================================================================
-    # 2. Load Checkpoint and Detect Model Type
+    # 2. Load Checkpoint
     # =========================================================================
     print(f"\nLoading checkpoint from: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location=device)
 
-    # Detect model type based on checkpoint keys
-    is_mil_model = "attention_state_dict" in checkpoint
-
-    if is_mil_model:
-        print("Detected MIL model (PhikonABMIL)")
-        from my_lib.model import PhikonABMIL
-
-        model = PhikonABMIL(checkpoint["config"])
-        model.attention.load_state_dict(checkpoint["attention_state_dict"])
-        model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
-    else:
-        print("Detected CNN model (ResNet18)")
-        model = ResNet18(checkpoint["config"])
-        model.load_state_dict(checkpoint["state_dict"])
+    print("Loading PhikonABMIL model...")
+    model = PhikonABMIL(checkpoint["config"])
+    model.attention.load_state_dict(checkpoint["attention_state_dict"])
+    model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
 
     stats = checkpoint.get("stats", {})
     model.to(device)
@@ -899,33 +794,20 @@ def run_inference(
     print(f"Class mapping: {idx_to_label}")
 
     # =========================================================================
-    # 3. Create Test DataLoader (depends on model type)
+    # 3. Create Test DataLoader
     # =========================================================================
     print(f"\nLoading test data from: {test_dir}")
 
-    if is_mil_model:
-        # MIL model: use TiledTestDataset with batch_size=1
-        test_dataset = TiledTestDataset(
-            test_dir=test_dir, tile_size=tile_size, half_step=half_step
-        )
-        test_loader = torch.utils.data.DataLoader(
-            test_dataset,
-            batch_size=1,  # Must be 1 for variable tile counts
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-        )
-    else:
-        # CNN model: use TestDataset with batching
-        transform = get_val_transforms(img_size=img_size)
-        test_dataset = TestDataset(test_dir=test_dir, transform=transform)
-        test_loader = torch.utils.data.DataLoader(
-            test_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-        )
+    test_dataset = TiledTestDataset(
+        test_dir=test_dir, tile_size=tile_size, half_step=half_step
+    )
+    test_loader = torch.utils.data.DataLoader(
+        test_dataset,
+        batch_size=1,  # Must be 1 for variable tile counts
+        shuffle=False,
+        num_workers=4,
+        pin_memory=True,
+    )
 
     # =========================================================================
     # 4. Run Inference
@@ -936,34 +818,19 @@ def run_inference(
     all_predictions = []
 
     with torch.no_grad():
-        for batch_data in test_loader:
-            if is_mil_model:
-                # MIL: tiles is (1, N_tiles, 3, 224, 224), squeeze batch dim
-                tiles, filenames = batch_data
-                tiles = tiles.squeeze(0).to(device)  # (N_tiles, 3, 224, 224)
+        for tiles, filenames in test_loader:
+            # tiles is (1, N_tiles, 3, 224, 224), squeeze batch dim
+            tiles = tiles.squeeze(0).to(device)  # (N_tiles, 3, 224, 224)
 
-                # Forward pass (single bag)
-                with torch.amp.autocast(
-                    device_type=device.type, enabled=(device.type == "cuda")
-                ):
-                    logits, _ = model.forward_single(tiles)
+            # Forward pass (single bag)
+            with torch.amp.autocast(
+                device_type=device.type, enabled=(device.type == "cuda")
+            ):
+                logits, _ = model.forward_single(tiles)
 
-                pred = logits.argmax(dim=1).cpu().item()
-                all_filenames.append(filenames[0])
-                all_predictions.append(pred)
-            else:
-                # CNN: standard batched inference
-                images, filenames = batch_data
-                images = images.to(device)
-
-                with torch.amp.autocast(
-                    device_type=device.type, enabled=(device.type == "cuda")
-                ):
-                    logits = model(images)
-
-                predictions = logits.argmax(dim=1).cpu().numpy()
-                all_filenames.extend(filenames)
-                all_predictions.extend(predictions)
+            pred = logits.argmax(dim=-1).cpu().item()
+            all_filenames.append(filenames[0])
+            all_predictions.append(pred)
 
     # =========================================================================
     # 5. Create and Save CSV
@@ -990,235 +857,3 @@ def run_inference(
     print(df["label"].value_counts())
 
     return df
-
-
-def run_experiment_abmil(
-    hyperparams_dict: dict = None,
-    model_params_dict: dict = None,
-):
-    """
-    Complete training pipeline for PhikonABMIL.
-
-    Uses the generic fit() function - no code duplication needed since
-    train_one_epoch/validate_one_epoch now handle list inputs (MIL mode).
-
-    Args:
-        hyperparams_dict: Dictionary containing training hyperparameters:
-            - experiment_name (str): Name for the experiment (default: "phikon_abmil")
-            - data_dir (str): Root data directory (default: "data")
-            - classification_json (str): Path to JSON with shrek/blob classification
-            - tile_size (int): Tile size for Phikon (default: 224)
-            - half_step (bool): Use overlapping tiles (default: False)
-            - batch_size (int): Training batch size (default: 1)
-            - val_split (float): Fraction for validation set (default: 0.2)
-            - epochs (int): Maximum training epochs (default: 50)
-            - lr (float): Learning rate (default: 1e-4)
-            - weight_decay (float): AdamW weight decay (default: 1e-4)
-            - l1_lambda (float): L1 regularization coefficient (default: 0.0)
-            - l2_lambda (float): L2 regularization coefficient (default: 0.0)
-            - patience (int): Early stopping patience (default: 10)
-            - evaluation_metric (str): Metric to monitor (default: "val_f1")
-            - seed (int): Random seed (default: 42)
-            - verbose (int): Print frequency (default: 1)
-
-        model_params_dict: Dictionary containing model parameters:
-            - num_classes (int): Number of output classes (default: 4)
-            - attention_hidden_dim (int): Attention hidden dimension (default: 256)
-            - classifier_hidden_dim (int): Classifier hidden dimension (default: 256)
-            - dropout (float): Dropout rate (default: 0.25)
-            - freeze_backbone (bool): Freeze Phikon backbone (default: True)
-
-    Returns:
-        tuple: (trained_model, training_history, dataset_info)
-    """
-    from my_lib.data_module import prepare_tiled_dataloaders
-    from my_lib.model import PhikonABMIL
-
-    # Default hyperparameters
-    default_hyperparams = {
-        "experiment_name": "phikon_abmil",
-        "data_dir": "data",
-        "classification_json": "manual_fix_classification_report.json",
-        "tile_size": 224,
-        "half_step": False,
-        "batch_size": 1,
-        "val_split": 0.2,
-        "epochs": 50,
-        "lr": 1e-4,
-        "weight_decay": 1e-4,
-        "l1_lambda": 0.0,
-        "l2_lambda": 0.0,
-        "patience": 10,
-        "evaluation_metric": "val_f1",
-        "seed": 42,
-        "verbose": 1,
-    }
-    if hyperparams_dict is None:
-        hyperparams_dict = {}
-    hyperparams = {**default_hyperparams, **hyperparams_dict}
-
-    # Default model parameters
-    default_model_params = {
-        "num_classes": 4,
-        "attention_hidden_dim": 256,
-        "classifier_hidden_dim": 256,
-        "dropout": 0.25,
-        "freeze_backbone": True,
-    }
-    if model_params_dict is None:
-        model_params_dict = {}
-    model_params = {**default_model_params, **model_params_dict}
-
-    # Extract hyperparameters
-    experiment_name = hyperparams["experiment_name"]
-    data_dir = hyperparams["data_dir"]
-    classification_json = hyperparams["classification_json"]
-    tile_size = hyperparams["tile_size"]
-    half_step = hyperparams["half_step"]
-    batch_size = hyperparams["batch_size"]
-    val_split = hyperparams["val_split"]
-    epochs = hyperparams["epochs"]
-    lr = hyperparams["lr"]
-    weight_decay = hyperparams["weight_decay"]
-    l1_lambda = hyperparams["l1_lambda"]
-    l2_lambda = hyperparams["l2_lambda"]
-    patience = hyperparams["patience"]
-    evaluation_metric = hyperparams["evaluation_metric"]
-    seed = hyperparams["seed"]
-    verbose = hyperparams["verbose"]
-
-    # Set seeds
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-    # Device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    os.makedirs("models", exist_ok=True)
-
-    # =========================================================================
-    # 1. Load Tiled Data
-    # =========================================================================
-    print("\n" + "=" * 60)
-    print("LOADING TILED DATA")
-    print("=" * 60)
-
-    train_loader, val_loader, dataset_info = prepare_tiled_dataloaders(
-        data_dir=data_dir,
-        classification_json=classification_json,
-        tile_size=tile_size,
-        half_step=half_step,
-        batch_size=batch_size,
-        val_split=val_split,
-        exclude_shreks=True,
-        seed=seed,
-    )
-
-    # =========================================================================
-    # 2. Create ABMIL Model
-    # =========================================================================
-    print("\n" + "=" * 60)
-    print("CREATING PHIKON-ABMIL MODEL")
-    print("=" * 60)
-
-    model_config = {
-        "model_name": experiment_name,
-        **model_params,
-    }
-
-    model = PhikonABMIL(model_config)
-    model = model.to(device)
-
-    # Count parameters
-    total_params = sum(p.numel() for p in model.parameters())
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Total parameters: {total_params:,}")
-    print(f"Trainable parameters: {trainable_params:,}")
-    print(f"Frozen parameters: {total_params - trainable_params:,}")
-
-    # =========================================================================
-    # 3. Setup Training
-    # =========================================================================
-    print("\n" + "=" * 60)
-    print("SETTING UP TRAINING")
-    print("=" * 60)
-
-    # Only optimize trainable parameters
-    trainable_params_list = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(
-        trainable_params_list, lr=lr, weight_decay=weight_decay
-    )
-
-    # Class weights for imbalanced data
-    class_counts = np.bincount(
-        [train_loader.dataset.dataset.targets[i] for i in train_loader.dataset.indices]
-    )
-    class_weights = 1.0 / class_counts
-    class_weights = class_weights / class_weights.sum() * len(class_weights)
-    class_weights = torch.tensor(class_weights, dtype=torch.float32).to(device)
-    print(f"Class weights: {class_weights.cpu().numpy()}")
-
-    criterion = torch.nn.CrossEntropyLoss(weight=class_weights)
-    scaler = torch.amp.GradScaler(device.type, enabled=(device.type == "cuda"))
-
-    # TensorBoard
-    writer = SummaryWriter(f"runs/{experiment_name}")
-
-    print(f"Experiment: {experiment_name}")
-    print(f"Learning rate: {lr}")
-    print(f"Epochs: {epochs}, Patience: {patience}")
-
-    # =========================================================================
-    # 4. Train Model (using generic fit function)
-    # =========================================================================
-    print("\n" + "=" * 60)
-    print("TRAINING")
-    print("=" * 60)
-
-    model, history = fit(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        epochs=epochs,
-        criterion=criterion,
-        optimizer=optimizer,
-        scaler=scaler,
-        device=device,
-        l1_lambda=l1_lambda,
-        l2_lambda=l2_lambda,
-        patience=patience,
-        evaluation_metric=evaluation_metric,
-        mode="max",
-        restore_best_weights=True,
-        writer=writer,
-        verbose=verbose,
-        experiment_name=experiment_name,
-    )
-
-    # =========================================================================
-    # 5. Save Final Model
-    # =========================================================================
-    print("\n" + "=" * 60)
-    print("SAVING MODEL")
-    print("=" * 60)
-
-    checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
-    model.save_checkpoint(
-        checkpoint_path,
-        extra_stats={
-            "final_train_loss": history["train_loss"][-1],
-            "final_val_loss": history["val_loss"][-1],
-            "final_train_f1": history["train_f1"][-1],
-            "final_val_f1": history["val_f1"][-1],
-            "best_val_f1": max(history["val_f1"]),
-            "hyperparams": hyperparams,
-            "idx_to_label": dataset_info["idx_to_label"],
-        },
-    )
-
-    print("\nTraining complete!")
-    print(f"Best Val F1: {max(history['val_f1']):.4f}")
-
-    return model, history, dataset_info

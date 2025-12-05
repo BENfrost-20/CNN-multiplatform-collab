@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import models
 
 
 class AbstractCNN(nn.Module, ABC):
@@ -77,60 +76,6 @@ class AbstractCNN(nn.Module, ABC):
         full_logits = torch.cat(all_logits, dim=0)
         torch.save(full_logits, output_path)
         print(f"-> Logits saved to {output_path} with shape {full_logits.shape}")
-
-
-class ResNet18(AbstractCNN):
-    """
-    ResNet18 baseline model for image classification.
-    Uses pretrained ImageNet weights by default.
-
-    Config options:
-        - num_classes (int): Number of output classes (default: 4)
-        - pretrained (bool): Use ImageNet pretrained weights (default: True)
-        - freeze_backbone (bool): Freeze all layers except final FC (default: False)
-        - dropout (float): Dropout before final FC layer (default: 0.0)
-    """
-
-    def __init__(self, config: dict):
-        super().__init__(config)
-
-        num_classes = config.get("num_classes", 4)
-        pretrained = config.get("pretrained", True)
-        freeze_backbone = config.get("freeze_backbone", False)
-        dropout = config.get("dropout", 0.0)
-
-        # Load pretrained ResNet18
-        weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
-        self.backbone = models.resnet18(weights=weights)
-
-        # Optionally freeze backbone layers
-        if freeze_backbone:
-            for param in self.backbone.parameters():
-                param.requires_grad = False
-
-        # Replace final FC layer with custom head
-        in_features = self.backbone.fc.in_features
-
-        if dropout > 0:
-            self.backbone.fc = nn.Sequential(
-                nn.Dropout(p=dropout),
-                nn.Linear(in_features, num_classes),
-            )
-        else:
-            self.backbone.fc = nn.Linear(in_features, num_classes)
-
-        # Always keep the head trainable
-        for param in self.backbone.fc.parameters():
-            param.requires_grad = True
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass returning raw logits."""
-        return self.backbone(x)
-
-
-# =============================================================================
-# Attention-Based Multiple Instance Learning (ABMIL) with Phikon-v2
-# =============================================================================
 
 
 class GatedAttention(nn.Module):

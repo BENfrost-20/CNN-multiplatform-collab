@@ -58,6 +58,23 @@ bigger imgs -> bigger memory consumption -> the batch must be smaller to fit in 
 PRO bigger imgs -> We conserve more deatail about the cell that could be essential to perform classification
 PRO bigger batch size -> Having bigger batch size makes training more stable
 
+
+
+# Phikon is a dead end
+Phikon works on biopsy strip looked at at around 20x 40x zoom
+
+We're likely working at around 2.5x - 5x
+
+
+
+
+
+
+
+
+
+
+
 # IDEAs after resnet18 traing
 We're overfitting like crazy and learning nothing
 We need to use every pixel of information we get -> probably resizing imgs is wrong
