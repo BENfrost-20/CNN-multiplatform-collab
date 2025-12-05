@@ -3,7 +3,13 @@ import os
 import numpy as np
 import torch
 from sklearn.metrics import f1_score
-from torch.utils.tensorboard import SummaryWriter
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+    TENSORBOARD_AVAILABLE = True
+except (ImportError, AttributeError):
+    TENSORBOARD_AVAILABLE = False
+    SummaryWriter = None
 
 from my_lib.data_module import prepare_dataloaders
 from my_lib.model import ResNet18
@@ -416,7 +422,15 @@ def run_experiment(
     scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
 
     # TensorBoard writer
-    writer = SummaryWriter(f"runs/{experiment_name}")
+    use_tensorboard = hyperparams.get("use_tensorboard", True) and TENSORBOARD_AVAILABLE
+    if use_tensorboard:
+        writer = SummaryWriter(f"runs/{experiment_name}")
+    else:
+        writer = None
+        if not TENSORBOARD_AVAILABLE:
+            print("[Warning] TensorBoard not available, skipping TensorBoard logging")
+        else:
+            print("[Info] TensorBoard disabled in hyperparameters")
 
     # =========================================================================
     # 4. Train Model
