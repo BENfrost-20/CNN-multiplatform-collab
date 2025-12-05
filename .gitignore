@@ -25,3 +25,6 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .DS_Store
+other_data
+experiment_log
+*.csv

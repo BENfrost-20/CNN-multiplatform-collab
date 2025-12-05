@@ -53,6 +53,26 @@ Overlapped images with masks. Masks have same size as images but they also conta
 
 CHOICE: 
 
+There's a tradeoff between img size and batch size
+bigger imgs -> bigger memory consumption -> the batch must be smaller to fit in the memory
+PRO bigger imgs -> We conserve more deatail about the cell that could be essential to perform classification
+PRO bigger batch size -> Having bigger batch size makes training more stable
+
+# IDEAs after resnet18 traing
+We're overfitting like crazy and learning nothing
+We need to use every pixel of information we get -> probably resizing imgs is wrong
+We need to use every overfitting mitigation we can get:
+- Data augmentation
+- Dropout
+- Reg strategies
+
+NOTE: There are not healty examples 
+
+
+# Tilying of the imgs
+
+
+# What is ResNet? How is Resnet18 constructed??
 
 
 
