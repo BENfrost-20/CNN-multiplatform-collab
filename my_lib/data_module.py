@@ -611,15 +611,47 @@ def get_train_transforms(
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
+                pad_value=(0, 0, 0),  # Black padding
             ),
-            # ========== NEW AUGMENTATIONS ==========
+            # ========== GEOMETRIC TRANSFORMATIONS ==========
+            # Random flips (tissue orientation invariance)
             A.HorizontalFlip(p=0.5),
             A.VerticalFlip(p=0.5),
+            # Rotations (up to 45 degrees)
             A.Rotate(limit=45, p=0.5),
+            # Random scaling/zoom
+            A.RandomScale(scale_limit=0.15, p=0.4),
+            # Elastic deformations
+            A.ElasticTransform(alpha=30, sigma=5, p=0.2),
+            
+            # ========== COLOR/INTENSITY TRANSFORMATIONS ==========
+            # Random brightness and contrast
             A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.5),
-            A.GaussNoise(p=0.2),
-            A.CLAHE(p=0.3),
+            # Random gamma
+            A.RandomGamma(gamma_limit=(80, 120), p=0.3),
+            # CLAHE
+            A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.3),
+            
+            # ========== NOISE AUGMENTATIONS ==========
+            # Gaussian noise
+            A.GaussNoise(mean=0.0, var=(10.0, 50.0), p=0.3),
+            # ISO noise
+            A.ISONoise(p=0.1),
+            # Multiplicative noise
+            A.MultiplicativeNoise(multiplier=[0.9, 1.1], p=0.2),
+            
+            # ========== COLOR SPACE TRANSFORMATIONS ==========
+            # Random hue-saturation
+            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.2),
+            # RGB shift
+            A.RGBShift(r_shift_limit=20, g_shift_limit=20, b_shift_limit=20, p=0.15),
+            
+            # ========== TISSUE-SPECIFIC AUGMENTATIONS ==========
+            # Coarse dropout (simulate tissue holes)
+            A.CoarseDropout(num_holes=4, hole_height_range=(8, 32), hole_width_range=(8, 32), p=0.2),
+            # Channel dropout
+            A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
+            
             # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
@@ -667,60 +699,8 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
+                pad_value=(0, 0, 0),  # Black padding
             ),
-            # ========== GEOMETRIC TRANSFORMATIONS ==========
-            # Random flips (tissue orientation invariance)
-            A.HorizontalFlip(p=0.5),
-            A.VerticalFlip(p=0.5),
-            # Rotations (up to 90 degrees - tissue can be rotated)
-            A.Rotate(limit=90, p=0.5),
-            # Random scaling/zoom (simulate different magnifications)
-            A.RandomScale(scale_limit=0.15, p=0.5),
-            # Translations (shift up to 10% - simulate slide movement)
-            A.ShiftScaleRotate(shift_limit=0.1, scale_limit=0, rotate_limit=0, p=0.5),
-            # Elastic deformations (tissue deformation, natural variation)
-            A.ElasticTransform(alpha=30, sigma=5, p=0.3),
-            # Grid distortion (local tissue deformation)
-            A.GridDistortion(num_steps=5, distort_limit=0.1, p=0.2),
-            
-            # ========== COLOR/INTENSITY TRANSFORMATIONS ==========
-            # Random brightness and contrast (staining variations)
-            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.6),
-            # Gaussian blur (simulate out-of-focus areas)
-            A.GaussianBlur(blur_limit=3, p=0.2),
-            # Motion blur (simulate slide movement)
-            A.MotionBlur(blur_limit=3, p=0.1),
-            # Random gamma (exposure variations)
-            A.RandomGamma(gamma_limit=(80, 120), p=0.3),
-            # CLAHE (Contrast Limited Adaptive Histogram Equalization - good for medical)
-            A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.3),
-            # Random brightness and contrast enhancement
-            A.RandomBrightnessContrast(brightness_limit=0.1, contrast_limit=0.2, p=0.3),
-            
-            # ========== NOISE AUGMENTATIONS ==========
-            # Gaussian noise (sensor/acquisition noise)
-            A.GaussNoise(var_limit=(10.0, 50.0), p=0.4),
-            # ISO noise (realistic camera noise)
-            A.ISONoise(p=0.1),
-            # Multiplicative noise (shadow artifacts)
-            A.MultiplicativeNoise(multiplier=[0.9, 1.1], p=0.2),
-            
-            # ========== COLOR SPACE TRANSFORMATIONS ==========
-            # Random hue-saturation (staining color variations)
-            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.3),
-            # RGB shift (color channel variations from staining differences)
-            A.RGBShift(r_shift_limit=20, g_shift_limit=20, b_shift_limit=20, p=0.2),
-            # Random colors (simulate staining color drift)
-            A.RandomRain(p=0.05),
-            A.RandomFog(p=0.05),
-            
-            # ========== ADVANCED TISSUE-SPECIFIC AUGMENTATIONS ==========
-            # Coarse dropout (simulate tissue holes/artifacts)
-            A.CoarseDropout(max_holes=4, max_height=32, max_width=32, p=0.2),
-            # Channel dropout (simulate missing color channel from imaging)
-            A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
-            
             # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
