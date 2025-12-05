@@ -8,6 +8,23 @@ import matplotlib.pyplot as plt
 from PIL import Image
 
 def display_random_images(path="./data/training"):
+    """
+    Display random sample images from each class folder in a grid layout.
+    
+    This utility function is useful for quick dataset exploration and visualization.
+    Displays 3 random images from each class in a grid for visual inspection.
+    
+    Args:
+        path: Root path containing class subfolders (default: "./data/training")
+              Expected structure: path/class_name_1/, path/class_name_2/, etc.
+    
+    Returns:
+        None (displays matplotlib figures)
+    
+    Example:
+        display_random_images("./data/train_data")
+        # Shows 3 random images from each class
+    """
     folder = os.listdir(path)
 
     for f in folder:
@@ -25,7 +42,34 @@ def display_random_images(path="./data/training"):
         plt.show()
 
 def overlap_images_with_mask(source_dir="./data/train_data", overlapped_dir="./data/overlapped_data"):
-    """Overlays masks onto images using a cyan tint and saves them."""
+    """
+    Overlay binary masks onto images with a colored tint for visualization.
+    
+    This function loads image-mask pairs and creates a blended visualization where
+    masked regions are highlighted with a cyan color overlay. Useful for:
+    - Visualizing tissue region annotations
+    - Quality checking mask accuracy
+    - Creating diagnostic overlays for manual review
+    
+    Process:
+    1. Finds matching image and mask pairs (img_*.png and mask_*.png)
+    2. Creates colored overlay in masked regions
+    3. Blends overlay with original image
+    4. Saves result to output directory
+    
+    Args:
+        source_dir: Directory containing image and mask files (default: "./data/train_data")
+                   Expected: img_001.png, mask_001.png, img_002.png, mask_002.png, etc.
+        overlapped_dir: Output directory for blended images (default: "./data/overlapped_data")
+    
+    Returns:
+        None (saves blended images to disk)
+    
+    Note:
+        - Color: Cyan (0, 255, 255) in BGR format
+        - Alpha: 0.5 (50% overlay transparency)
+        - Skips image-mask pairs with mismatched dimensions
+    """
     os.makedirs(overlapped_dir, exist_ok=True)
     files = sorted([f for f in os.listdir(source_dir) if f.startswith("img_") and f.endswith(".png")])
     
@@ -68,8 +112,46 @@ def overlap_images_with_mask(source_dir="./data/train_data", overlapped_dir="./d
 
 def find_mirrored_images(image_dir="./data/train_data", json_path="./manual_fix_classification_report.json"):
     """
-    Identifies images that are geometric transformations (rotations, flips, resizes) 
-    of others and updates the JSON file.
+    Detect geometric duplicate images (flips, rotations, resizes) in the dataset.
+    
+    This function identifies images that are geometric transformations of each other
+    using image fingerprinting. It checks all 8 transformations from the dihedral group D4:
+    - Identity (original)
+    - Horizontal flip
+    - Vertical flip
+    - 180° rotation
+    - 90° clockwise rotation
+    - 90° counterclockwise rotation
+    - Transpose (diagonal flip)
+    - Anti-transpose (anti-diagonal flip)
+    
+    Why it matters:
+    - Duplicate or near-duplicate images can artificially inflate validation metrics
+    - Geometric duplicates might not be apparent from filenames
+    - Dataset cleaning improves model generalization
+    
+    Algorithm:
+    1. Normalize each image to 16x16 fingerprint (ignores scale/minor cropping)
+    2. Generate all 8 geometric variants of each fingerprint
+    3. Compare against previously seen images
+    4. Record matches with transformation type
+    5. Save results to JSON file
+    
+    Args:
+        image_dir: Directory containing training images (default: "./data/train_data")
+        json_path: Path to JSON file for storing results (default: "./manual_fix_classification_report.json")
+    
+    Returns:
+        None (updates/creates JSON file with 'geometric_duplicates' key)
+    
+    Output format (JSON):
+        {
+            "geometric_duplicates": [
+                ["img_current.png", "img_match.png", "flip_horizontal"],
+                ["img_other.png", "img_ref.png", "rotate_90_cw"],
+                ...
+            ]
+        }
     """
     # Load or initialize JSON
     if os.path.exists(json_path):
@@ -137,7 +219,38 @@ def copy_mirrored_pairs_to_folder(json_path="./manual_fix_classification_report.
                                         source_dir="./data/train_data", 
                                         output_base_dir="./data/mirrored_pairs"):
     """
-    Reads 'geometric_duplicates' from JSON and copies pairs into organized subfolders.
+    Organize detected geometric duplicate pairs into separate folders for manual review.
+    
+    This function reads the 'geometric_duplicates' list from JSON (produced by find_mirrored_images)
+    and creates organized subfolders, each containing one duplicate pair. Useful for:
+    - Manual verification of detected duplicates
+    - Deciding which image to keep/remove
+    - Quality assurance on dataset cleaning
+    
+    Folder structure created:
+        output_base_dir/
+        ├── pair_000_flip_horizontal/
+        │   ├── img_current.png
+        │   └── img_match.png
+        ├── pair_001_rotate_90_cw/
+        │   ├── img_other.png
+        │   └── img_ref.png
+        └── pair_002_duplicate_resized/
+            └── img_sample.png
+    
+    Args:
+        json_path: Path to JSON with geometric_duplicates list 
+                  (default: "./manual_fix_classification_report.json")
+        source_dir: Source directory containing original images (default: "./data/train_data")
+        output_base_dir: Base directory for organizing pairs (default: "./data/mirrored_pairs")
+    
+    Returns:
+        None (creates folders and copies image pairs to disk)
+    
+    Note:
+        - Skips pairs where source images don't exist
+        - Folder names include the transformation type for easy identification
+        - Gracefully handles errors and logs them
     """
     if not os.path.exists(json_path) or not os.path.exists(source_dir):
         print("Error: JSON or Source Directory not found.")
@@ -177,3 +290,219 @@ def copy_mirrored_pairs_to_folder(json_path="./manual_fix_classification_report.
             print(f"Error copying pair {i}: {e}")
 
     print(f"Operation complete. Copied {copied_count} groups.")
+
+
+def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_label, 
+                               target_class=None, img_size=384, device='cpu', num_images=5):
+    """
+    Visualize Class Activation Maps (CAM) - decision heatmaps showing which regions 
+    the neural network focuses on for classification.
+    
+    This function creates visual explanations of model predictions by:
+    1. Hooking into the last feature map layer during forward pass
+    2. Computing weighted combinations of feature maps using final layer weights
+    3. Overlaying the resulting activation maps on original images
+    4. Displaying which regions the model considers important for each class
+    
+    CAM Interpretation:
+    - Red/bright regions: High model activation (regions important for prediction)
+    - Blue/dark regions: Low model activation (regions less important)
+    - Allows understanding if the model focuses on meaningful tissue features
+    
+    Why CAM matters:
+    - Model interpretability: Understand what the network learned
+    - Sanity check: Verify model focuses on relevant tissue regions
+    - Debugging: Identify when model makes predictions based on artifacts
+    - Trust: Build confidence in model decisions for clinical use
+    
+    Algorithm:
+    1. Register forward hook on last convolutional layer
+    2. Forward pass through model to get activations
+    3. Extract weights from final fully connected layer
+    4. Compute CAM = sum(weights[class] * activation_maps)
+    5. Normalize and overlay on original image with colormap
+    
+    Args:
+        model: Trained PyTorch classifier model
+               Expected structure: model.classifier or similar with final linear layer
+        images_tensor: Preprocessed images tensor (batch_size, 3, H, W)
+                      Should be normalized with ImageNet stats
+        original_images: Original images for visualization (batch_size, H, W, 3)
+                        In RGB format (0-255)
+        idx_to_label: Dictionary mapping class indices to class names
+                     (e.g., {0: 'HER2(+)', 1: 'Luminal A', ...})
+        target_class: Optional specific class to visualize CAM for.
+                     If None, uses predicted class for each image
+        img_size: Size of processed images (default: 384)
+        device: Device to run model on ('cpu' or 'cuda')
+        num_images: Number of images to visualize (default: 5)
+    
+    Returns:
+        None (displays matplotlib figure with CAM overlays)
+    
+    Example:
+        visualize_decision_heatmap(
+
+            model=trained_model,
+            images_tensor=preprocessed_batch,
+            original_images=original_batch,
+            idx_to_label={0: 'HER2(+)', 1: 'Luminal A', 2: 'Luminal B', 3: 'Triple negative'},
+            device='cuda',
+            num_images=5
+        )
+    """
+    import torch
+    
+    model.eval()
+    
+    # Determine the feature extraction layer based on model structure
+    # ResNet18 stores the convolutional backbone in 'backbone' attribute
+    target_layer = None
+    if hasattr(model, 'backbone'):
+        backbone = model.backbone
+        # ResNet18 backbone has attributes like layer4
+        if hasattr(backbone, 'layer4'):
+            # Get the last block of the last layer
+            target_layer = backbone.layer4[-1].conv2
+        elif hasattr(backbone, 'features'):
+            target_layer = backbone.features[-1]
+    
+    if target_layer is None:
+        print("Error: Could not identify feature extraction layer in model")
+        return
+    
+    # Storage for activations captured from hook
+    activations = []
+    
+    def hook_fn(module, input, output):
+        """Capture feature maps during forward pass."""
+        activations.append(output.detach())
+    
+    # Register forward hook to capture activations
+    handle = target_layer.register_forward_hook(hook_fn)
+    
+    try:
+        # Extract final layer weights for CAM computation
+        # Works for ResNet18 and similar architectures
+        fc_weights = None
+        
+        if hasattr(model, 'backbone') and hasattr(model.backbone, 'fc'):
+            # ResNet18 wrapped model with backbone attribute
+            fc_layer = model.backbone.fc
+            if isinstance(fc_layer, torch.nn.Sequential):
+                fc_weights = fc_layer[-1].weight.data.cpu().numpy()  # Last linear layer
+            else:
+                fc_weights = fc_layer.weight.data.cpu().numpy()
+        elif hasattr(model, 'classifier'):
+            fc_layer = model.classifier
+            if isinstance(fc_layer, torch.nn.Sequential):
+                fc_weights = fc_layer[-1].weight.data.cpu().numpy()  # Last linear layer
+            else:
+                fc_weights = fc_layer.weight.data.cpu().numpy()
+        elif hasattr(model, 'fc'):
+            fc_weights = model.fc.weight.data.cpu().numpy()
+        
+        if fc_weights is None:
+            print("Error: Could not find final classification layer")
+            return
+        
+        # Forward pass to generate predictions and capture activations
+        with torch.no_grad():
+            outputs = model(images_tensor.to(device))
+            predictions = outputs.argmax(dim=1).cpu().numpy()
+        
+        # Get captured feature maps
+        if len(activations) == 0:
+            print("Error: No activations captured. Check model architecture.")
+            return
+        
+        feature_maps = activations[0].cpu().numpy()
+        
+        # Determine visualization grid size
+        num_to_display = min(num_images, len(images_tensor))
+        
+        if num_to_display <= 5:
+            fig_rows, fig_cols = 1, num_to_display
+            figsize = (num_to_display * 4, 4)
+        else:
+            fig_rows = (num_to_display + 4) // 5  # Ceiling division
+            fig_cols = 5
+            figsize = (20, fig_rows * 4)
+        
+        fig, axes = plt.subplots(fig_rows, fig_cols, figsize=figsize)
+        
+        # Ensure axes is always 1D for consistent indexing
+        if fig_rows * fig_cols == 1:
+            axes = np.array([axes])
+        else:
+            axes = axes.flatten()
+        
+        title_suffix = f"Class: {idx_to_label[target_class]}" if target_class is not None else "Predicted Class"
+        fig.suptitle(f'Neural Network Decision Heatmaps - {title_suffix}',
+                    fontsize=16, fontweight='bold')
+        
+        # Visualize CAM for each image
+        for i in range(num_to_display):
+            ax = axes[i]
+            
+            # Determine which class to visualize CAM for
+            class_idx = target_class if target_class is not None else predictions[i]
+            
+            # Compute weighted activation map (CAM)
+            # CAM = sum over channels: (weight_channel * activation_channel)
+            cam = np.zeros(feature_maps.shape[2:], dtype=np.float32)
+            for channel_idx, weight in enumerate(fc_weights[class_idx]):
+                cam += weight * feature_maps[i, channel_idx]
+            
+            # Resize CAM to match original image size
+            cam = cv2.resize(cam, (img_size, img_size))
+            
+            # Apply ReLU to keep only positive activations
+            cam = np.maximum(cam, 0)
+            
+            # Normalize to [0, 1]
+            cam_max = cam.max()
+            if cam_max > 0:
+                cam = cam / cam_max
+            else:
+                cam = cam  # Handle edge case of all-zero CAM
+            
+            # Convert original image to numpy if it's a tensor
+            orig_img = original_images[i]
+            if isinstance(orig_img, torch.Tensor):
+                # Convert from normalized tensor to uint8
+                orig_img = orig_img.cpu().numpy()
+                # If normalized (0-1), scale to 0-255
+                if orig_img.max() <= 1.0:
+                    orig_img = (orig_img * 255).astype(np.uint8)
+                # If in channels-first format (C, H, W), transpose to (H, W, C)
+                if orig_img.ndim == 3 and orig_img.shape[0] in [1, 3, 4]:
+                    orig_img = np.transpose(orig_img, (1, 2, 0))
+                    if orig_img.shape[2] == 1:
+                        orig_img = orig_img[:, :, 0]
+            else:
+                orig_img = orig_img.astype(np.uint8)
+            
+            # Display original image with CAM overlay
+            ax.imshow(orig_img, cmap='gray' if orig_img.ndim == 2 else None)
+            # Overlay with 'turbo' colormap (red=high, blue=low) at 50% transparency
+            im = ax.imshow(cam, cmap='turbo', alpha=0.5)
+            
+            # Add prediction info to title
+            conf = outputs[i, class_idx].cpu().numpy() * 100
+            ax.set_title(f"{idx_to_label[class_idx]}\n({conf:.1f}%)", 
+                        fontsize=12, fontweight='bold')
+            ax.axis('off')
+        
+        # Hide any unused subplots
+        for j in range(num_to_display, len(axes)):
+            axes[j].axis('off')
+        
+        plt.tight_layout()
+        plt.show()
+        
+    finally:
+        # Always remove the hook to prevent memory leaks
+        handle.remove()
+
+

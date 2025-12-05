@@ -14,7 +14,29 @@ from cryptography.fernet import Fernet
 
 def set_global_seed(seed: int):
     """
-    Sets the seed for reproducibility across multiple libraries.
+    Sets the random seed across all libraries to ensure reproducible results.
+    
+    This function initializes seeds for:
+    - Python's built-in random module
+    - NumPy's random number generator
+    - PyTorch CPU operations
+    - PyTorch GPU operations (CUDA)
+    - Python's hash function
+    - CUDA backend determinism
+    
+    This is crucial for:
+    - Reproducible research (same results on same hardware)
+    - Debugging (consistent behavior across runs)
+    - Fair comparisons between model variants
+    
+    Note: Setting deterministic=True and benchmark=False has a 5-30% performance cost
+    but ensures strict reproducibility. Consider disabling for production inference.
+    
+    Args:
+        seed: Random seed integer (typically 0-2^32-1)
+    
+    Returns:
+        None (prints confirmation message)
     """
     # Set seed for Python's built-in random module
     random.seed(seed)
@@ -76,15 +98,62 @@ def log_metrics_to_tensorboard(
 
 
 def encode(secret_value, pin):
-    # derive key from PIN
+    """
+    Encrypt a secret value using a PIN-derived encryption key.
+    
+    Uses Fernet (symmetric encryption from the cryptography library) to safely
+    encrypt secrets. The encryption key is derived from a PIN using SHA256 hashing.
+    
+    This is used to store sensitive credentials (API keys, tokens) in the notebook
+    in an encrypted form. Decryption requires the correct PIN.
+    
+    Args:
+        secret_value: String to encrypt (e.g., API token, password)
+        pin: PIN string used to derive the encryption key
+    
+    Returns:
+        None (prints encrypted ciphertext that can be copied to notebook)
+    
+    Usage:
+        encode("my_secret_api_key", "1234")
+        # Output: gAAAAABpJKTeHfbJbj7wGR5ca... (copy this to notebook)
+    """
+    # Derive encryption key from PIN using SHA256 hash
     key = base64.urlsafe_b64encode(hashlib.sha256(pin.encode()).digest())
     f = Fernet(key)
 
+    # Encrypt the secret value
     ciphertext = f.encrypt(secret_value.encode())
     print(ciphertext.decode())
 
 
 def extract_custom_caccola(input_path, output_path="caccola.png"):
+    """
+    Extract a custom Shrek cutout (caccola) from an image with refined HSV tuning.
+    
+    This function:
+    1. Loads an image containing a Shrek artifact/cutout
+    2. Applies dual HSV color detection:
+       - Standard green body detection (Shrek green color range)
+       - Custom shine/highlight detection (tunable via this function)
+    3. Cleans up the mask using morphological operations
+    4. Crops to the content with padding
+    5. Saves as a transparent PNG (RGBA with alpha channel)
+    
+    The resulting PNG can be used with CaccolaOverlay for data augmentation.
+    
+    Args:
+        input_path: Path to input image containing Shrek cutout
+        output_path: Path to save the extracted transparent PNG (default: "caccola.png")
+    
+    Returns:
+        None (saves transparent PNG to disk)
+    
+    Output:
+        RGBA PNG with:
+        - RGB channels: The Shrek image
+        - Alpha channel: Transparency mask (detected pixels = opaque, background = transparent)
+    """
     img = cv2.imread(input_path)
 
     # --- 1. THE GREEN BODY (Keep this standard) ---
@@ -142,6 +211,37 @@ def extract_custom_caccola(input_path, output_path="caccola.png"):
 
 
 def tuner(image_path):
+    """
+    Interactive HSV color range tuner for fine-tuning color detection masks.
+    
+    This function launches an interactive OpenCV window with trackbars to adjust
+    HSV thresholds in real-time. Useful for:
+    - Fine-tuning color detection for Shrek artifacts
+    - Understanding HSV ranges for specific colors
+    - Finding optimal thresholds for your images
+    
+    Workflow:
+    1. Adjust trackbars (H/S/V ranges) to isolate desired colors
+    2. See real-time preview: original image on left, masked result on right
+    3. Press ESC to exit
+    4. Copy printed values to use in extract_custom_caccola()
+    
+    Args:
+        image_path: Path to the image to tune color detection on
+    
+    Returns:
+        None (prints final HSV threshold values to copy into code)
+    
+    Controls:
+        - Left/Right: Adjust each trackbar
+        - ESC: Exit tuner and print final values
+    
+    Note:
+        HSV ranges:
+        - H (Hue): 0-179 (color: red=0, yellow=30, green=60, cyan=90, blue=120, magenta=150)
+        - S (Saturation): 0-255 (colorfulness: 0=gray, 255=pure color)
+        - V (Value): 0-255 (brightness: 0=black, 255=bright)
+    """
     def nothing(x):
         pass
 
