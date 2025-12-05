@@ -610,9 +610,7 @@ def get_train_transforms(
             A.PadIfNeeded(
                 min_height=img_size,
                 min_width=img_size,
-                position='top_left',
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
             ),
             # ========== GEOMETRIC TRANSFORMATIONS ==========
             # Random flips (tissue orientation invariance)
@@ -649,7 +647,7 @@ def get_train_transforms(
             
             # ========== TISSUE-SPECIFIC AUGMENTATIONS ==========
             # Coarse dropout (simulate tissue holes)
-            A.CoarseDropout(max_holes=4, max_height=16, max_width=16, p=0.2),
+            A.CoarseDropout(p=0.2),
             # Channel dropout
             A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
             
@@ -699,9 +697,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
             A.PadIfNeeded(
                 min_height=img_size,
                 min_width=img_size,
-                position='top_left',
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
             ),
             # ========================================
             # Normalize and convert to tensor
@@ -752,9 +748,7 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
             A.PadIfNeeded(
                 min_height=img_size,
                 min_width=img_size,
-                position='top_left',
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
             ),
             A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
             ToTensorV2(),
