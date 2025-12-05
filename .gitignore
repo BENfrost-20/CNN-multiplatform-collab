@@ -12,6 +12,11 @@ dataloader*.png
 runs/
 *.tfevents*
 
+# Ignora i modelli salvati
+*.pt
+*.pth
+models/
+
 # Ignora output e dataset
 predictions.csv
 experiment_log.csv
