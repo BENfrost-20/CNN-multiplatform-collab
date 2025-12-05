@@ -258,60 +258,92 @@ def fit(
 
 
 def run_experiment(
-    experiment_name: str = "resnet18_baseline",
-    # Data parameters
-    data_dir: str = "data",
-    classification_json: str = "manual_fix_classification_report.json",
-    img_size: int = 224,
-    batch_size: int = 32,
-    val_split: float = 0.2,
-    caccola_prob: float = 0.0,
-    # Model parameters
-    num_classes: int = 4,
-    pretrained: bool = True,
-    freeze_backbone: bool = False,
-    dropout: float = 0.0,
-    # Training parameters
-    epochs: int = 5,
-    lr: float = 1e-4,
-    weight_decay: float = 1e-4,
-    l1_lambda: float = 0.0,
-    l2_lambda: float = 0.0,
-    # Early stopping
-    patience: int = 10,
-    evaluation_metric: str = "val_f1",
-    # Misc
-    seed: int = 42,
-    verbose: int = 1,
+    hyperparams_dict: dict = None,
+    model_params_dict: dict = None,
 ):
     """
     Complete training pipeline for ResNet18: load data, train model, log metrics, save best model.
 
     Args:
-        experiment_name: Name for the experiment (used for saving models and logs)
-        data_dir: Root data directory
-        classification_json: Path to JSON with shrek/blob classification
-        img_size: Input image size (square)
-        batch_size: Training batch size
-        val_split: Fraction for validation set
-        caccola_prob: Probability of caccola overlay augmentation (0 to disable)
-        num_classes: Number of output classes
-        pretrained: Use ImageNet pretrained weights
-        freeze_backbone: Freeze ResNet backbone (train only classifier)
-        dropout: Dropout rate before classifier
-        epochs: Maximum training epochs
-        lr: Learning rate
-        weight_decay: AdamW weight decay
-        l1_lambda: L1 regularization coefficient
-        l2_lambda: L2 regularization coefficient
-        patience: Early stopping patience (0 to disable)
-        evaluation_metric: Metric to monitor for early stopping
-        seed: Random seed
-        verbose: Print frequency (1 = every epoch)
+        hyperparams_dict: Dictionary containing training hyperparameters:
+            - experiment_name (str): Name for the experiment (default: "resnet18_baseline")
+            - data_dir (str): Root data directory (default: "data")
+            - classification_json (str): Path to JSON with shrek/blob classification
+            - img_size (int): Input image size (default: 224)
+            - batch_size (int): Training batch size (default: 32)
+            - val_split (float): Fraction for validation set (default: 0.2)
+            - caccola_prob (float): Probability of caccola overlay augmentation (default: 0.0)
+            - epochs (int): Maximum training epochs (default: 5)
+            - lr (float): Learning rate (default: 1e-4)
+            - weight_decay (float): AdamW weight decay (default: 1e-4)
+            - l1_lambda (float): L1 regularization coefficient (default: 0.0)
+            - l2_lambda (float): L2 regularization coefficient (default: 0.0)
+            - patience (int): Early stopping patience, 0 to disable (default: 10)
+            - evaluation_metric (str): Metric to monitor for early stopping (default: "val_f1")
+            - seed (int): Random seed (default: 42)
+            - verbose (int): Print frequency, 1 = every epoch (default: 1)
+
+        model_params_dict: Dictionary containing model constructor parameters:
+            - num_classes (int): Number of output classes (default: 4)
+            - pretrained (bool): Use ImageNet pretrained weights (default: True)
+            - freeze_backbone (bool): Freeze ResNet backbone (default: False)
+            - dropout (float): Dropout rate before classifier (default: 0.0)
 
     Returns:
         tuple: (trained_model, training_history, dataset_info)
     """
+    # Set defaults for hyperparams_dict
+    default_hyperparams = {
+        "experiment_name": "resnet18_baseline",
+        "data_dir": "data",
+        "classification_json": "manual_fix_classification_report.json",
+        "img_size": 224,
+        "batch_size": 32,
+        "val_split": 0.2,
+        "caccola_prob": 0.0,
+        "epochs": 5,
+        "lr": 1e-4,
+        "weight_decay": 1e-4,
+        "l1_lambda": 0.0,
+        "l2_lambda": 0.0,
+        "patience": 10,
+        "evaluation_metric": "val_f1",
+        "seed": 42,
+        "verbose": 1,
+    }
+    if hyperparams_dict is None:
+        hyperparams_dict = {}
+    hyperparams = {**default_hyperparams, **hyperparams_dict}
+
+    # Set defaults for model_params_dict
+    default_model_params = {
+        "num_classes": 4,
+        "pretrained": True,
+        "freeze_backbone": False,
+        "dropout": 0.0,
+    }
+    if model_params_dict is None:
+        model_params_dict = {}
+    model_params = {**default_model_params, **model_params_dict}
+
+    # Extract hyperparameters for convenience
+    experiment_name = hyperparams["experiment_name"]
+    data_dir = hyperparams["data_dir"]
+    classification_json = hyperparams["classification_json"]
+    img_size = hyperparams["img_size"]
+    batch_size = hyperparams["batch_size"]
+    val_split = hyperparams["val_split"]
+    caccola_prob = hyperparams["caccola_prob"]
+    epochs = hyperparams["epochs"]
+    lr = hyperparams["lr"]
+    weight_decay = hyperparams["weight_decay"]
+    l1_lambda = hyperparams["l1_lambda"]
+    l2_lambda = hyperparams["l2_lambda"]
+    patience = hyperparams["patience"]
+    evaluation_metric = hyperparams["evaluation_metric"]
+    seed = hyperparams["seed"]
+    verbose = hyperparams["verbose"]
+
     # Set seeds for reproducibility
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -349,12 +381,10 @@ def run_experiment(
     print("CREATING MODEL")
     print("=" * 60)
 
+    # Build model config from model_params, adding experiment_name
     model_config = {
         "model_name": experiment_name,
-        "num_classes": num_classes,
-        "pretrained": pretrained,
-        "freeze_backbone": freeze_backbone,
-        "dropout": dropout,
+        **model_params,
     }
 
     model = ResNet18(model_config)
@@ -433,7 +463,87 @@ def run_experiment(
     )
     print(f"TensorBoard logs: runs/{experiment_name}")
 
+    # =========================================================================
+    # 6. Log to CSV
+    # =========================================================================
+    _log_experiment_to_csv(
+        hyperparams=hyperparams,
+        model_params=model_params,
+        best_val_f1=best_val_f1,
+        best_epoch=best_epoch,
+        csv_path="experiment_log.csv",
+    )
+
     return model, history, dataset_info
+
+
+def _log_experiment_to_csv(
+    hyperparams: dict,
+    model_params: dict,
+    best_val_f1: float,
+    best_epoch: int,
+    csv_path: str = "experiment_log.csv",
+):
+    """
+    Log experiment hyperparameters, model parameters, and results to a CSV file.
+    Appends to existing file or creates new one with headers.
+    """
+    import csv
+    from datetime import datetime
+
+    # Combine all data into a single row
+    row_data = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "best_val_f1": best_val_f1,
+        "best_epoch": best_epoch,
+    }
+
+    # Add hyperparameters with 'hp_' prefix
+    for key, value in hyperparams.items():
+        row_data[f"hp_{key}"] = value
+
+    # Add model parameters with 'mp_' prefix
+    for key, value in model_params.items():
+        row_data[f"mp_{key}"] = value
+
+    # Check if file exists to determine if we need headers
+    file_exists = os.path.exists(csv_path)
+
+    # Read existing headers if file exists
+    existing_headers = []
+    if file_exists:
+        with open(csv_path, "r", newline="") as f:
+            reader = csv.reader(f)
+            existing_headers = next(reader, [])
+
+    # Merge headers (keep existing + add new columns)
+    all_headers = list(existing_headers)
+    for key in row_data.keys():
+        if key not in all_headers:
+            all_headers.append(key)
+
+    # If new columns were added, we need to rewrite the file
+    if set(all_headers) != set(existing_headers) and file_exists:
+        # Read existing data
+        with open(csv_path, "r", newline="") as f:
+            reader = csv.DictReader(f)
+            existing_data = list(reader)
+
+        # Rewrite with new headers
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=all_headers)
+            writer.writeheader()
+            for row in existing_data:
+                writer.writerow(row)
+
+    # Append new row
+    with open(csv_path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=all_headers)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row_data)
+
+    print(f"Experiment logged to: {csv_path}")
 
 
 # =============================================================================

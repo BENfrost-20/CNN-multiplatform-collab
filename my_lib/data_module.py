@@ -3,7 +3,6 @@ import math
 import os
 import random
 import shutil
-from tqdm import tqdm
 
 import albumentations as A
 import cv2
@@ -13,121 +12,7 @@ import torch
 from albumentations.pytorch import ToTensorV2
 from sklearn.model_selection import StratifiedShuffleSplit
 from torch.utils.data import DataLoader, Dataset
-from torchvision.datasets import ImageFolder
-
-
-def extract_custom_caccola(input_path, output_path="caccola.png"):
-    img = cv2.imread(input_path)
-
-    # --- 1. THE GREEN BODY (Keep this standard) ---
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    lower_green = np.array([35, 50, 50])  # Standard Shrek Green
-    upper_green = np.array([90, 255, 255])
-    mask_green = cv2.inRange(hsv, lower_green, upper_green)
-
-    # --- 2. THE SHINE (Your Custom Values) ---
-    # PLUG YOUR SLIDER NUMBERS HERE!
-    # Order: [Hue, Saturation, Value]
-
-    # From "Low" sliders
-    lower_shine = np.array([0, 16, 160])
-
-    # From "High" sliders
-    upper_shine = np.array([84, 255, 255])
-
-    mask_shine = cv2.inRange(hsv, lower_shine, upper_shine)
-
-    # --- 3. MERGE & CLEAN ---
-    # We combine the Green Body AND your Custom Shine
-    final_mask = cv2.bitwise_or(mask_green, mask_shine)
-
-    # Clean up noise (morphological opening/closing)
-    kernel = np.ones((5, 5), np.uint8)
-    final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_OPEN, kernel)
-    final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_CLOSE, kernel)
-
-    # --- 4. CROP TO CONTENT ---
-    contours, _ = cv2.findContours(
-        final_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    if contours:
-        c = max(contours, key=cv2.contourArea)
-        x, y, w, h = cv2.boundingRect(c)
-
-        # Add padding
-        pad = 5
-        x, y = max(0, x - pad), max(0, y - pad)
-        w, h = w + 2 * pad, h + 2 * pad
-
-        # Crop
-        img_crop = img[y : y + h, x : x + w]
-        mask_crop = final_mask[y : y + h, x : x + w]
-
-        # Save as Transparent PNG
-        b, g, r = cv2.split(img_crop)
-        rgba = [b, g, r, mask_crop]
-        cv2.imwrite(output_path, cv2.merge(rgba, 4))
-        print(f"Saved with custom tuning to {output_path}")
-    else:
-        print("Nothing found. Check your values!")
-
-
-def tuner(image_path):
-    def nothing(x):
-        pass
-
-    # Load image
-    img = cv2.imread(image_path)
-    # Resize if too big so it fits on screen
-    img = cv2.resize(img, (0, 0), fx=0.5, fy=0.5)
-
-    cv2.namedWindow("Tuner")
-
-    # Create Trackbars for Lower and Upper HSV
-    # Initial values set to your current "Lax" settings
-    cv2.createTrackbar("Low H", "Tuner", 0, 179, nothing)
-    cv2.createTrackbar("High H", "Tuner", 180, 179, nothing)
-
-    cv2.createTrackbar("Low S", "Tuner", 0, 255, nothing)
-    cv2.createTrackbar("High S", "Tuner", 130, 255, nothing)  # Try moving this one!
-
-    cv2.createTrackbar("Low V", "Tuner", 150, 255, nothing)
-    cv2.createTrackbar("High V", "Tuner", 255, 255, nothing)
-
-    while True:
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-
-        # Get current positions of all trackbars
-        l_h = cv2.getTrackbarPos("Low H", "Tuner")
-        h_h = cv2.getTrackbarPos("High H", "Tuner")
-        l_s = cv2.getTrackbarPos("Low S", "Tuner")
-        h_s = cv2.getTrackbarPos("High S", "Tuner")
-        l_v = cv2.getTrackbarPos("Low V", "Tuner")
-        h_v = cv2.getTrackbarPos("High V", "Tuner")
-
-        lower_bound = np.array([l_h, l_s, l_v])
-        upper_bound = np.array([h_h, h_s, h_v])
-
-        # Create Mask
-        mask = cv2.inRange(hsv, lower_bound, upper_bound)
-
-        # Show the result: original image overlaid with the mask
-        result = cv2.bitwise_and(img, img, mask=mask)
-
-        # Stack vertically for easy comparison
-        stacked = np.hstack((img, result))
-        cv2.imshow("Tuner", stacked)
-
-        key = cv2.waitKey(1) & 0xFF
-        if key == 27:  # Press 'ESC' to exit
-            break
-
-    cv2.destroyAllWindows()
-
-    print("Final Values to copy:")
-    print(f"lower_white = np.array([{l_h}, {l_s}, {l_v}])")
-    print(f"upper_white = np.array([{h_h}, {h_s}, {h_v}])")
+from tqdm import tqdm
 
 
 def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
@@ -247,14 +132,6 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
     print(f"Done! All results in '{output_root}'")
 
 
-def make_torch_ds(path):
-    """
-    Given the path of the data this function returns a torch dataset of the set
-    """
-    dataset = ImageFolder(root=path)
-    return dataset
-
-
 def make_split(train_ds, val_pct):
     """
     Split data into train and val set
@@ -290,7 +167,6 @@ def make_loader(ds, batch_size, shuffle, drop_last):
         drop_last=drop_last,
         num_workers=num_workers,
         pin_memory=True,  # Faster GPU transfer
-        pin_memory_device="cuda" if torch.cuda.is_available() else "",
         prefetch_factor=4,  # Load 4 batches ahead
     )
 
@@ -648,7 +524,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
 
 
 # =============================================================================
-# Normalization function 
+# Normalization function
 # =============================================================================
 
 
@@ -656,21 +532,25 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
     """
     Internal helper: Calculates Mean and Std on geometrically transformed images (Resize + Pad).
     """
-    print(f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})...")
-    
+    print(
+        f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})..."
+    )
+
     # Define geometry-only transform (Resize + Pad) without normalization
     # We scale to 0-1 (div by 255) to compute float statistics
-    stat_transform = A.Compose([
-        A.LongestMaxSize(max_size=img_size),
-        A.PadIfNeeded(
-            min_height=img_size, 
-            min_width=img_size, 
-            border_mode=cv2.BORDER_CONSTANT, 
-            value=(0, 0, 0) # Black padding
-        ),
-        A.Normalize(mean=(0,0,0), std=(1,1,1), max_pixel_value=255.0), 
-        ToTensorV2()
-    ])
+    stat_transform = A.Compose(
+        [
+            A.LongestMaxSize(max_size=img_size),
+            A.PadIfNeeded(
+                min_height=img_size,
+                min_width=img_size,
+                border_mode=cv2.BORDER_CONSTANT,
+                value=(0, 0, 0),  # Black padding
+            ),
+            A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
+            ToTensorV2(),
+        ]
+    )
 
     # Temporary dataset for statistics (disable augmentations like caccola)
     temp_dataset = FilteredImageDataset(
@@ -679,16 +559,16 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
         classification_json=classification_json,
         transform=stat_transform,
         exclude_shreks=exclude_shreks,
-        caccola_overlay=None 
+        caccola_overlay=None,
     )
 
     # Use max available workers and large batch size for speed
     loader = DataLoader(
-        temp_dataset, 
-        batch_size=64, 
-        shuffle=False, 
-        num_workers=os.cpu_count() or 4, 
-        pin_memory=True
+        temp_dataset,
+        batch_size=64,
+        shuffle=False,
+        num_workers=os.cpu_count() or 4,
+        pin_memory=True,
     )
 
     pixel_sum = torch.zeros(3)
@@ -696,16 +576,15 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
     total_pixels = 0
 
     # Iterate over dataset
-    from tqdm import tqdm # Ensure import exists
     for images, _ in tqdm(loader, desc="[DataModule] Scanning pixels"):
         # Sum over Batch, Height, Width -> Result is [3] (Channels)
         pixel_sum += images.sum(dim=[0, 2, 3])
-        pixel_sq_sum += (images ** 2).sum(dim=[0, 2, 3])
+        pixel_sq_sum += (images**2).sum(dim=[0, 2, 3])
         total_pixels += images.size(0) * images.size(2) * images.size(3)
 
     # Calculate final stats
     final_mean = pixel_sum / total_pixels
-    final_var = (pixel_sq_sum / total_pixels) - (final_mean ** 2)
+    final_var = (pixel_sq_sum / total_pixels) - (final_mean**2)
     final_std = torch.sqrt(final_var)
 
     return final_mean.tolist(), final_std.tolist()
@@ -757,27 +636,29 @@ def prepare_dataloaders(
     # --- NORMALIZATION LOGIC START ---
     if mean is None or std is None:
         stats_file = os.path.join(data_dir, f"stats_{img_size}.json")
-        
+
         # 1. Try loading from cache
         if os.path.exists(stats_file):
             print(f"[DataModule] Loading cached stats from: {stats_file}")
-            with open(stats_file, 'r') as f:
+            with open(stats_file, "r") as f:
                 stats = json.load(f)
-                mean, std = stats['mean'], stats['std']
-        
+                mean, std = stats["mean"], stats["std"]
+
         # 2. Calculate if no cache exists
         else:
             mean, std = _calculate_dataset_stats(
                 data_dir=data_dir,
                 classification_json=classification_json,
                 img_size=img_size,
-                exclude_shreks=exclude_shreks
+                exclude_shreks=exclude_shreks,
             )
             # Save to cache
-            with open(stats_file, 'w') as f:
-                json.dump({'mean': mean, 'std': std}, f)
-    
-    print(f"[DataModule] Using Mean: {[round(x,3) for x in mean]}, Std: {[round(x,3) for x in std]}")
+            with open(stats_file, "w") as f:
+                json.dump({"mean": mean, "std": std}, f)
+
+    print(
+        f"[DataModule] Using Mean: {[round(x, 3) for x in mean]}, Std: {[round(x, 3) for x in std]}"
+    )
     # --- NORMALIZATION LOGIC END ---
 
     # torch.manual_seed(seed)
