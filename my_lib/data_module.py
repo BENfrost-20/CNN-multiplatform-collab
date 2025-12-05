@@ -3,6 +3,7 @@ import math
 import os
 import random
 import shutil
+from tqdm import tqdm
 
 import albumentations as A
 import cv2
@@ -647,6 +648,70 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
 
 
 # =============================================================================
+# Normalization function 
+# =============================================================================
+
+
+def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_shreks):
+    """
+    Internal helper: Calculates Mean and Std on geometrically transformed images (Resize + Pad).
+    """
+    print(f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})...")
+    
+    # Define geometry-only transform (Resize + Pad) without normalization
+    # We scale to 0-1 (div by 255) to compute float statistics
+    stat_transform = A.Compose([
+        A.LongestMaxSize(max_size=img_size),
+        A.PadIfNeeded(
+            min_height=img_size, 
+            min_width=img_size, 
+            border_mode=cv2.BORDER_CONSTANT, 
+            value=(0, 0, 0) # Black padding
+        ),
+        A.Normalize(mean=(0,0,0), std=(1,1,1), max_pixel_value=255.0), 
+        ToTensorV2()
+    ])
+
+    # Temporary dataset for statistics (disable augmentations like caccola)
+    temp_dataset = FilteredImageDataset(
+        data_dir=os.path.join(data_dir, "train_data"),
+        labels_csv=os.path.join(data_dir, "train_labels.csv"),
+        classification_json=classification_json,
+        transform=stat_transform,
+        exclude_shreks=exclude_shreks,
+        caccola_overlay=None 
+    )
+
+    # Use max available workers and large batch size for speed
+    loader = DataLoader(
+        temp_dataset, 
+        batch_size=64, 
+        shuffle=False, 
+        num_workers=os.cpu_count() or 4, 
+        pin_memory=True
+    )
+
+    pixel_sum = torch.zeros(3)
+    pixel_sq_sum = torch.zeros(3)
+    total_pixels = 0
+
+    # Iterate over dataset
+    from tqdm import tqdm # Ensure import exists
+    for images, _ in tqdm(loader, desc="[DataModule] Scanning pixels"):
+        # Sum over Batch, Height, Width -> Result is [3] (Channels)
+        pixel_sum += images.sum(dim=[0, 2, 3])
+        pixel_sq_sum += (images ** 2).sum(dim=[0, 2, 3])
+        total_pixels += images.size(0) * images.size(2) * images.size(3)
+
+    # Calculate final stats
+    final_mean = pixel_sum / total_pixels
+    final_var = (pixel_sq_sum / total_pixels) - (final_mean ** 2)
+    final_std = torch.sqrt(final_var)
+
+    return final_mean.tolist(), final_std.tolist()
+
+
+# =============================================================================
 # Main Pipeline Function
 # =============================================================================
 
@@ -688,6 +753,33 @@ def prepare_dataloaders(
     Returns:
         train_loader, val_loader, dataset_info (dict with class mappings etc.)
     """
+
+    # --- NORMALIZATION LOGIC START ---
+    if mean is None or std is None:
+        stats_file = os.path.join(data_dir, f"stats_{img_size}.json")
+        
+        # 1. Try loading from cache
+        if os.path.exists(stats_file):
+            print(f"[DataModule] Loading cached stats from: {stats_file}")
+            with open(stats_file, 'r') as f:
+                stats = json.load(f)
+                mean, std = stats['mean'], stats['std']
+        
+        # 2. Calculate if no cache exists
+        else:
+            mean, std = _calculate_dataset_stats(
+                data_dir=data_dir,
+                classification_json=classification_json,
+                img_size=img_size,
+                exclude_shreks=exclude_shreks
+            )
+            # Save to cache
+            with open(stats_file, 'w') as f:
+                json.dump({'mean': mean, 'std': std}, f)
+    
+    print(f"[DataModule] Using Mean: {[round(x,3) for x in mean]}, Std: {[round(x,3) for x in std]}")
+    # --- NORMALIZATION LOGIC END ---
+
     # torch.manual_seed(seed)
     # np.random.seed(seed)
 
