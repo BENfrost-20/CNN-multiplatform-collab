@@ -206,6 +206,10 @@ def make_loader(ds, batch_size, shuffle, drop_last):
     Returns:
         DataLoader object with optimized settings
     """
+    
+    # Determine optimal number of workers (0 for Windows, CPU count for Unix)
+    import os
+    num_workers = 0 if os.name == 'nt' else min(4, os.cpu_count() or 1)
 
     # Create DataLoader with performance optimizations
     return DataLoader(
