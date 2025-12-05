@@ -576,19 +576,15 @@ def get_train_transforms(
     """
     Create Albumentations transform pipeline for training data.
     
-    Uses the "letterbox" method:
-    - Resizes image to fit within img_size while maintaining aspect ratio
-    - Pads shorter dimension with black (0) to reach square size
-    - This preserves aspect ratio and avoids distortion
+    Uses Resize to enforce consistent output dimensions:
+    - Resizes all images to img_size x img_size
+    - This ensures all batches have matching tensor dimensions
     
     Transform pipeline:
-    1. LongestMaxSize: Scale so longest side = img_size
-    2. PadIfNeeded: Pad to img_size x img_size with black borders
+    1. Resize: Scale to img_size x img_size (enforces consistency)
+    2. Data augmentations (flips, rotations, color, noise, etc.)
     3. Normalize: Standardize using ImageNet or custom mean/std
     4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
-    
-    Note: Caccola overlay augmentation is applied separately in FilteredImageDataset,
-    not in this transform pipeline.
     
     Args:
         img_size: Target image size in pixels (creates square img_size x img_size)
@@ -605,13 +601,9 @@ def get_train_transforms(
 
     return A.Compose(
         [
-            # Letterbox: resize maintaining aspect ratio, then pad to square
-            A.LongestMaxSize(max_size=img_size),
-            A.PadIfNeeded(
-                min_height=img_size,
-                min_width=img_size,
-                border_mode=cv2.BORDER_CONSTANT,
-            ),
+            # Resize to fixed dimensions (ensures consistent batch sizes)
+            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+            
             # ========== GEOMETRIC TRANSFORMATIONS ==========
             # Random flips (tissue orientation invariance)
             A.HorizontalFlip(p=0.5),
@@ -663,19 +655,15 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
     """
     Create Albumentations transform pipeline for validation/test data.
     
-    Uses the same "letterbox" method as training transforms:
-    - Resizes image to fit within img_size while maintaining aspect ratio
-    - Pads shorter dimension with black (0) to reach square size
-    - This preserves aspect ratio and avoids distortion
+    Uses Resize to enforce consistent output dimensions:
+    - Resizes all images to img_size x img_size
+    - This ensures all batches have matching tensor dimensions
+    - No augmentations for fair evaluation
     
     Transform pipeline:
-    1. LongestMaxSize: Scale so longest side = img_size
-    2. PadIfNeeded: Pad to img_size x img_size with black borders
-    3. Normalize: Standardize using ImageNet or custom mean/std
-    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
-    
-    Note: No augmentations (rotation, flips, etc.) are applied on validation set
-    to ensure fair evaluation metrics.
+    1. Resize: Scale to img_size x img_size (enforces consistency)
+    2. Normalize: Standardize using ImageNet or custom mean/std
+    3. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
     
     Args:
         img_size: Target image size in pixels (creates square img_size x img_size)
@@ -692,13 +680,8 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
 
     return A.Compose(
         [
-            # Letterbox: resize maintaining aspect ratio, then pad to square
-            A.LongestMaxSize(max_size=img_size),
-            A.PadIfNeeded(
-                min_height=img_size,
-                min_width=img_size,
-                border_mode=cv2.BORDER_CONSTANT,
-            ),
+            # Resize to fixed dimensions (ensures consistent batch sizes)
+            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
             # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
@@ -744,12 +727,7 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
     # We scale to 0-1 (div by 255) to compute float statistics
     stat_transform = A.Compose(
         [
-            A.LongestMaxSize(max_size=img_size),
-            A.PadIfNeeded(
-                min_height=img_size,
-                min_width=img_size,
-                border_mode=cv2.BORDER_CONSTANT,
-            ),
+            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
             A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
             ToTensorV2(),
         ]
