@@ -607,7 +607,7 @@ def get_train_transforms(
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                fill=(0, 0, 0),  # Black padding
+                value=(0, 0, 0),  # Black padding
             ),
             # ========== NEW AUGMENTATIONS ==========
             A.HorizontalFlip(p=0.5),
@@ -663,7 +663,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                fill=(0, 0, 0),  # Black padding
+                value=(0, 0, 0),  # Black padding
             ),
             # ========== GEOMETRIC TRANSFORMATIONS ==========
             # Random flips (tissue orientation invariance)
@@ -691,8 +691,8 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
             A.RandomGamma(gamma_limit=(80, 120), p=0.3),
             # CLAHE (Contrast Limited Adaptive Histogram Equalization - good for medical)
             A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.3),
-            # Random contrast enhancement
-            A.RandomContrast(limit=0.2, p=0.3),
+            # Random brightness and contrast enhancement
+            A.RandomBrightnessContrast(brightness_limit=0.1, contrast_limit=0.2, p=0.3),
             
             # ========== NOISE AUGMENTATIONS ==========
             # Gaussian noise (sensor/acquisition noise)
