@@ -644,6 +644,9 @@ def get_train_transforms(
             A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
             
             # ========================================
+            # CRITICAL: Final Resize to guarantee 384x384 output
+            # (RandomScale and Rotate change dimensions, so enforce it here)
+            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
