@@ -8,11 +8,6 @@ data/*
 dataset_grids
 dataloader*.png
 
-# Ignora i modelli salvati
-*.pt
-*.pth
-models/
-
 # Ignora i log di tensorboard
 runs/
 *.tfevents*
