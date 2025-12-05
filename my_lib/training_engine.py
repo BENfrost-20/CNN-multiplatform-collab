@@ -348,13 +348,20 @@ def run_experiment(
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-    # Device setup
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    # Create models directory
-    os.makedirs("models", exist_ok=True)
+        # Device setup
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"Using device: {device}")
+        torch.cuda.empty_cache()
+        gc.collect()
+        print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
+    else:
+        device = torch.device("cpu")
+        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
+        # Create models directory
+        os.makedirs("models", exist_ok=True)
 
     # =========================================================================
     # 1. Load Data
@@ -668,10 +675,21 @@ def run_inference(
     # =========================================================================
     # 1. Setup Device
     # =========================================================================
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    device = torch.device(device)
-    print(f"Device: {device}")
+    # Controlla se MPS è disponibile (per Apple Silicon M1/M2/M3)
+    if torch.backends.mps.is_available():
+        device = torch.device("mps")
+        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
+    # Alternativa per GPU CUDA/AMD su Intel Mac più vecchi
+    elif torch.cuda.is_available():
+        device = torch.device("cuda")
+        print("CUDA è disponibile. I tensori useranno la GPU.")
+        torch.cuda.empty_cache()
+        gc.collect()
+        print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
+    else:
+        device = torch.device("cpu")
+        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
+
 
     # =========================================================================
     # 2. Load Model from Checkpoint
