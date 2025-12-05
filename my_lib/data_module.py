@@ -611,7 +611,7 @@ def get_train_transforms(
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                pad_value=(0, 0, 0),  # Black padding
+                fill_value=(0, 0, 0),  # Black padding
             ),
             # ========== GEOMETRIC TRANSFORMATIONS ==========
             # Random flips (tissue orientation invariance)
@@ -634,7 +634,7 @@ def get_train_transforms(
             
             # ========== NOISE AUGMENTATIONS ==========
             # Gaussian noise
-            A.GaussNoise(mean=0.0, var=(10.0, 50.0), p=0.3),
+            A.GaussNoise(p=0.3),
             # ISO noise
             A.ISONoise(p=0.1),
             # Multiplicative noise
@@ -648,7 +648,7 @@ def get_train_transforms(
             
             # ========== TISSUE-SPECIFIC AUGMENTATIONS ==========
             # Coarse dropout (simulate tissue holes)
-            A.CoarseDropout(num_holes=4, hole_height_range=(8, 32), hole_width_range=(8, 32), p=0.2),
+            A.CoarseDropout(max_holes=4, max_height=32, max_width=32, p=0.2),
             # Channel dropout
             A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
             
@@ -699,7 +699,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                pad_value=(0, 0, 0),  # Black padding
+                fill_value=(0, 0, 0),  # Black padding
             ),
             # ========================================
             # Normalize and convert to tensor
@@ -751,7 +751,7 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
                 min_height=img_size,
                 min_width=img_size,
                 border_mode=cv2.BORDER_CONSTANT,
-                value=(0, 0, 0),  # Black padding
+                fill_value=(0, 0, 0),  # Black padding
             ),
             A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
             ToTensorV2(),
