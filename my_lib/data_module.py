@@ -15,6 +15,224 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 
+# =============================================================================
+# Color Normalization (Macenko & Reinhard)
+# =============================================================================
+
+
+class MacenkoNormalizer:
+    """
+    Macenko stain normalization for H&E histopathology images.
+    
+    Reference: Macenko et al. "A method for normalizing histology slides for 
+    quantitative analysis", 2009
+    
+    This method:
+    1. Converts RGB to optical density (OD) space
+    2. Separates H&E stains using SVD in OD space
+    3. Normalizes stain concentrations to match a reference image
+    4. Reconstructs RGB image from normalized stains
+    """
+    
+    def __init__(self, target_concentrations=None, target_stains=None):
+        """
+        Args:
+            target_concentrations: Target stain concentrations (HxW, 2)
+            target_stains: Target stain vectors (2x3 matrix)
+        """
+        # Default target values (from a reference H&E image)
+        if target_stains is None:
+            self.target_stains = np.array([
+                [0.5626, 0.2159, 0.7201],  # Hematoxylin
+                [0.7201, 0.8012, 0.0895]   # Eosin
+            ])
+        else:
+            self.target_stains = target_stains
+            
+        if target_concentrations is None:
+            self.target_concentrations = np.array([[1.0, 1.0]])
+        else:
+            self.target_concentrations = target_concentrations
+    
+    def normalize(self, img, luminosity_threshold=0.8):
+        """
+        Normalize an H&E image using Macenko method.
+        
+        Args:
+            img: RGB image (numpy array, uint8, HxWx3)
+            luminosity_threshold: Threshold for tissue detection (default: 0.8)
+            
+        Returns:
+            Normalized RGB image (uint8, HxWx3)
+        """
+        # Convert to float [0, 1]
+        img = img.astype(np.float32) / 255.0
+        
+        # Reshape to pixels x channels
+        h, w, c = img.shape
+        img_flat = img.reshape(-1, 3)
+        
+        # Remove background (bright pixels)
+        luminosity = np.sqrt(np.sum(img_flat ** 2, axis=1))
+        tissue_mask = luminosity < luminosity_threshold
+        img_tissue = img_flat[tissue_mask]
+        
+        if len(img_tissue) < 100:  # Not enough tissue pixels
+            return (img * 255).astype(np.uint8)
+        
+        # Convert to optical density (OD)
+        OD = -np.log(img_tissue + 1e-6)
+        
+        # Remove transparent pixels (low OD)
+        OD_threshold = 0.15
+        OD_mask = np.all(OD > OD_threshold, axis=1)
+        OD_tissue = OD[OD_mask]
+        
+        if len(OD_tissue) < 100:
+            return (img * 255).astype(np.uint8)
+        
+        # Compute eigenvectors (stain directions) using SVD
+        try:
+            U, s, Vt = np.linalg.svd(OD_tissue.T, full_matrices=False)
+            V = Vt.T
+            
+            # Project onto first 2 principal components
+            proj = np.dot(OD_tissue, V[:, :2])
+            
+            # Find robust extremes (angle-based)
+            angles = np.arctan2(proj[:, 1], proj[:, 0])
+            min_angle_idx = np.percentile(angles, 1)
+            max_angle_idx = np.percentile(angles, 99)
+            
+            min_vec = OD_tissue[np.argmin(np.abs(angles - min_angle_idx))]
+            max_vec = OD_tissue[np.argmin(np.abs(angles - max_angle_idx))]
+            
+            # Normalize stain vectors
+            stain_matrix = np.array([min_vec, max_vec])
+            stain_matrix = stain_matrix / np.linalg.norm(stain_matrix, axis=1, keepdims=True)
+            
+            # Ensure H is first (more robust)
+            if stain_matrix[0, 0] < stain_matrix[1, 0]:
+                stain_matrix = stain_matrix[[1, 0], :]
+            
+        except np.linalg.LinAlgError:
+            return (img * 255).astype(np.uint8)
+        
+        # Calculate concentrations
+        concentrations = np.linalg.lstsq(stain_matrix.T, OD.T, rcond=None)[0].T
+        
+        # Normalize concentrations
+        max_concentrations = np.percentile(concentrations, 99, axis=0)
+        max_concentrations[max_concentrations == 0] = 1.0
+        concentrations = concentrations / max_concentrations
+        
+        # Apply target stain matrix and concentrations
+        OD_normalized = np.dot(concentrations, self.target_stains)
+        
+        # Convert back to RGB
+        img_normalized = np.exp(-OD_normalized)
+        img_normalized = np.clip(img_normalized, 0, 1)
+        
+        # Reconstruct full image
+        result = np.ones((h * w, 3))
+        result[tissue_mask] = img_normalized
+        result = result.reshape(h, w, 3)
+        
+        return (result * 255).astype(np.uint8)
+
+
+class ReinhardNormalizer:
+    """
+    Reinhard color normalization for histopathology images.
+    
+    Reference: Reinhard et al. "Color transfer between images", 2001
+    
+    This method:
+    1. Converts RGB to LAB color space
+    2. Normalizes mean and std of each channel to match reference
+    3. Converts back to RGB
+    """
+    
+    def __init__(self, target_means=None, target_stds=None):
+        """
+        Args:
+            target_means: Target LAB means [L, A, B] (default: typical H&E)
+            target_stds: Target LAB stds [L, A, B] (default: typical H&E)
+        """
+        # Default target statistics (from reference H&E images)
+        if target_means is None:
+            self.target_means = np.array([70.0, 0.0, 0.0])
+        else:
+            self.target_means = np.array(target_means)
+            
+        if target_stds is None:
+            self.target_stds = np.array([10.0, 10.0, 10.0])
+        else:
+            self.target_stds = np.array(target_stds)
+    
+    def normalize(self, img):
+        """
+        Normalize an image using Reinhard method.
+        
+        Args:
+            img: RGB image (numpy array, uint8, HxWx3)
+            
+        Returns:
+            Normalized RGB image (uint8, HxWx3)
+        """
+        # Convert to LAB
+        img_lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+        
+        # Calculate statistics
+        img_means = np.mean(img_lab, axis=(0, 1))
+        img_stds = np.std(img_lab, axis=(0, 1))
+        
+        # Avoid division by zero
+        img_stds[img_stds == 0] = 1.0
+        
+        # Normalize
+        img_normalized = (img_lab - img_means) / img_stds
+        img_normalized = img_normalized * self.target_stds + self.target_means
+        
+        # Clip to valid LAB range
+        img_normalized = np.clip(img_normalized, 0, 255).astype(np.uint8)
+        
+        # Convert back to RGB
+        img_rgb = cv2.cvtColor(img_normalized, cv2.COLOR_LAB2RGB)
+        
+        return img_rgb
+
+
+class StainNormalizationTransform(A.ImageOnlyTransform):
+    """
+    Albumentations-compatible transform for stain normalization.
+    
+    Can use either Macenko or Reinhard method.
+    """
+    
+    def __init__(self, method='macenko', always_apply=False, p=1.0):
+        """
+        Args:
+            method: 'macenko' or 'reinhard'
+            always_apply: Always apply transform
+            p: Probability of applying transform
+        """
+        super(StainNormalizationTransform, self).__init__(always_apply, p)
+        
+        if method == 'macenko':
+            self.normalizer = MacenkoNormalizer()
+        elif method == 'reinhard':
+            self.normalizer = ReinhardNormalizer()
+        else:
+            raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'")
+        
+        self.method = method
+    
+    def apply(self, img, **params):
+        """Apply stain normalization to image."""
+        return self.normalizer.normalize(img)
+
+
 def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
     """
     Classifies images into three categories based on color analysis and exports them.
@@ -572,6 +790,7 @@ def get_train_transforms(
     img_size: int = 512,
     mean: list = None,
     std: list = None,
+    stain_normalization: str = None,
 ):
     """
     Create Albumentations transform pipeline for training data.
@@ -582,14 +801,16 @@ def get_train_transforms(
     
     Transform pipeline:
     1. Resize: Scale to img_size x img_size (enforces consistency)
-    2. Data augmentations (flips, rotations, color, noise, etc.)
-    3. Normalize: Standardize using ImageNet or custom mean/std
-    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
+    2. [Optional] Stain normalization (Macenko or Reinhard)
+    3. Data augmentations (flips, rotations, color, noise, etc.)
+    4. Normalize: Standardize using ImageNet or custom mean/std
+    5. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
     
     Args:
         img_size: Target image size in pixels (creates square img_size x img_size)
         mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
         std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
+        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
     
     Returns:
         A.Compose object with the transform pipeline
@@ -599,10 +820,16 @@ def get_train_transforms(
     if std is None:
         std = [0.229, 0.224, 0.225]  # ImageNet defaults
 
-    return A.Compose(
-        [
-            # Resize to fixed dimensions (ensures consistent batch sizes)
-            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+    transforms_list = [
+        # Resize to fixed dimensions (ensures consistent batch sizes)
+        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+    ]
+    
+    # Add stain normalization if specified (before augmentations)
+    if stain_normalization in ['macenko', 'reinhard']:
+        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
+    
+    transforms_list.extend([
             
             # ========== GEOMETRIC TRANSFORMATIONS ==========
             # Random flips (tissue orientation invariance)
@@ -650,11 +877,13 @@ def get_train_transforms(
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
-        ]
-    )
+    ])
+    
+    return A.Compose(transforms_list)
 
 
-def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None):
+def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
+                      stain_normalization: str = None):
     """
     Create Albumentations transform pipeline for validation/test data.
     
@@ -665,13 +894,15 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
     
     Transform pipeline:
     1. Resize: Scale to img_size x img_size (enforces consistency)
-    2. Normalize: Standardize using ImageNet or custom mean/std
-    3. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
+    2. [Optional] Stain normalization (Macenko or Reinhard)
+    3. Normalize: Standardize using ImageNet or custom mean/std
+    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
     
     Args:
         img_size: Target image size in pixels (creates square img_size x img_size)
         mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
         std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
+        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
     
     Returns:
         A.Compose object with the transform pipeline
@@ -681,16 +912,23 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None)
     if std is None:
         std = [0.229, 0.224, 0.225]  # ImageNet defaults
 
-    return A.Compose(
-        [
-            # Resize to fixed dimensions (ensures consistent batch sizes)
-            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
-            # ========================================
-            # Normalize and convert to tensor
-            A.Normalize(mean=mean, std=std),
-            ToTensorV2(),
-        ]
-    )
+    transforms_list = [
+        # Resize to fixed dimensions (ensures consistent batch sizes)
+        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+    ]
+    
+    # Add stain normalization if specified
+    if stain_normalization in ['macenko', 'reinhard']:
+        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
+    
+    transforms_list.extend([
+        # ========================================
+        # Normalize and convert to tensor
+        A.Normalize(mean=mean, std=std),
+        ToTensorV2(),
+    ])
+    
+    return A.Compose(transforms_list)
 
 
 # =============================================================================
@@ -791,6 +1029,7 @@ def prepare_dataloaders(
     seed: int = 42,
     caccola_path: str = "caccola.png",
     caccola_prob: float = 0.5,
+    stain_normalization: str = None,
 ):
     """
     Complete data pipeline orchestrator that prepares train and validation dataloaders.
@@ -824,6 +1063,7 @@ def prepare_dataloaders(
         seed: Random seed for reproducibility (default: 42)
         caccola_path: Path to caccola.png overlay image (default: "caccola.png")
         caccola_prob: Probability of applying caccola per sample (default: 0.5)
+        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
     
     Returns:
         Tuple of (train_loader, val_loader, dataset_info) where:
@@ -919,8 +1159,18 @@ def prepare_dataloaders(
     train_idx, val_idx = next(sss.split(indices, targets))
 
     # Get transforms
-    train_transform = get_train_transforms(img_size=img_size, mean=mean, std=std)
-    val_transform = get_val_transforms(img_size=img_size, mean=mean, std=std)
+    train_transform = get_train_transforms(
+        img_size=img_size, 
+        mean=mean, 
+        std=std,
+        stain_normalization=stain_normalization
+    )
+    val_transform = get_val_transforms(
+        img_size=img_size, 
+        mean=mean, 
+        std=std,
+        stain_normalization=stain_normalization
+    )
 
     # Create separate datasets with appropriate transforms
     # Training dataset gets caccola overlay (blobs are skipped)

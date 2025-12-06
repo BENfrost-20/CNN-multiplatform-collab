@@ -1,4 +1,5 @@
 import os
+import gc
 
 import numpy as np
 import torch
@@ -288,6 +289,7 @@ def run_experiment(
             - evaluation_metric (str): Metric to monitor for early stopping (default: "val_f1")
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
+            - stain_normalization (str): Stain normalization method: 'macenko', 'reinhard', or None (default: None)
 
         model_params_dict: Dictionary containing model constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
@@ -323,6 +325,7 @@ def run_experiment(
         "evaluation_metric": "val_f1",
         "seed": 42,
         "verbose": 1,
+        "stain_normalization": None,
         "use_self_cleaning": False,
         "self_cleaning_models": 3,
         "self_cleaning_folder": "self_cleaning_predictions",
@@ -359,6 +362,7 @@ def run_experiment(
     evaluation_metric = hyperparams["evaluation_metric"]
     seed = hyperparams["seed"]
     verbose = hyperparams["verbose"]
+    stain_normalization = hyperparams["stain_normalization"]
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -383,6 +387,9 @@ def run_experiment(
     print("\n" + "=" * 60)
     print("LOADING DATA")
     print("=" * 60)
+    
+    if stain_normalization:
+        print(f"[Preprocessing] Using {stain_normalization.upper()} stain normalization")
 
     train_loader, val_loader, dataset_info = prepare_dataloaders(
         data_dir=data_dir,
@@ -393,6 +400,7 @@ def run_experiment(
         exclude_shreks=True,
         seed=seed,
         caccola_prob=caccola_prob,
+        stain_normalization=stain_normalization,
     )
 
     # =========================================================================
@@ -464,7 +472,42 @@ def run_experiment(
             l1_lambda=l1_lambda,
             l2_lambda=l2_lambda,
         )
-        # Return last trained model and its history for compatibility with notebooks
+        
+        # =========================================================================
+        # 5. Final Summary (Self-Cleaning Mode)
+        # =========================================================================
+        print("\n" + "=" * 60)
+        print("SELF-CLEANING TRAINING COMPLETE")
+        print("=" * 60)
+
+        best_val_f1 = max(history["val_f1"])
+        best_epoch = history["val_f1"].index(best_val_f1) + 1
+        print(f"Best Overall Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
+
+        # Save the best overall model using the AbstractCNN method
+        model.save_checkpoint(f"models/{experiment_name}_best_overall.pth")
+        print(f"Best overall model saved to: models/{experiment_name}_best_overall.pth")
+
+        # Save test logits if model qualifies for top-20
+        test_dir = os.path.join(data_dir, "test_data")
+        if os.path.exists(test_dir):
+            _save_top20_test_logits(
+                model=model,
+                test_dir=test_dir,
+                experiment_name=f"{experiment_name}_selfclean",
+                val_f1=best_val_f1,
+                img_size=img_size,
+                batch_size=batch_size,
+                device=device,
+                top_k=20,
+                output_folder="best_20_logits",
+            )
+        else:
+            print(f"[Warning] Test directory not found: {test_dir}. Skipping test logits generation.")
+
+        print("=" * 60)
+        
+        # Return best model and its history for compatibility with notebooks
         return model, history, dataset_info
     else:
         print("\n" + "=" * 60)
@@ -514,6 +557,23 @@ def run_experiment(
     )
     print(f"TensorBoard logs: runs/{experiment_name}")
 
+    # Save test logits if model qualifies for top-20
+    test_dir = os.path.join(data_dir, "test_data")
+    if os.path.exists(test_dir):
+        _save_top20_test_logits(
+            model=model,
+            test_dir=test_dir,
+            experiment_name=experiment_name,
+            val_f1=best_val_f1,
+            img_size=img_size,
+            batch_size=batch_size,
+            device=device,
+            top_k=20,
+            output_folder="best_20_logits",
+        )
+    else:
+        print(f"[Warning] Test directory not found: {test_dir}. Skipping test logits generation.")
+
     # =========================================================================
     # 6. Log to CSV
     # =========================================================================
@@ -526,6 +586,136 @@ def run_experiment(
     )
 
     return model, history, dataset_info
+
+
+def _save_top20_test_logits(
+    model,
+    test_dir: str,
+    experiment_name: str,
+    val_f1: float,
+    img_size: int,
+    batch_size: int,
+    device,
+    top_k: int = 20,
+    output_folder: str = "best_20_logits",
+):
+    """
+    Save test set logits if the model is among the top-K best models.
+    
+    Keeps only the top-K models based on validation F1 score, automatically
+    removing worse-performing models to maintain the limit.
+    
+    Args:
+        model: Trained model to generate predictions
+        test_dir: Directory containing test images
+        experiment_name: Name of the experiment/model architecture
+        val_f1: Validation F1 score achieved by this model
+        img_size: Image size for preprocessing
+        batch_size: Batch size for inference
+        device: torch.device for computation
+        top_k: Maximum number of best models to keep (default: 20)
+        output_folder: Folder to save logits (default: "best_20_logits")
+    
+    Returns:
+        None (logits saved to disk if model qualifies)
+    """
+    import glob
+    import re
+    
+    os.makedirs(output_folder, exist_ok=True)
+    
+    # Generate filename for this model
+    filename = f"{experiment_name}_f1_{val_f1:.4f}.npy"
+    filepath = os.path.join(output_folder, filename)
+    
+    # Get all existing logit files in the folder
+    existing_files = glob.glob(os.path.join(output_folder, "*.npy"))
+    
+    # Extract F1 scores from filenames
+    file_scores = []
+    for file in existing_files:
+        basename = os.path.basename(file)
+        # Match pattern: anything_f1_0.1234.npy
+        match = re.search(r'_f1_(\d+\.\d+)\.npy$', basename)
+        if match:
+            score = float(match.group(1))
+            file_scores.append((file, score))
+    
+    # Sort by F1 score (descending)
+    file_scores.sort(key=lambda x: x[1], reverse=True)
+    
+    # Check if current model should be saved
+    should_save = False
+    if len(file_scores) < top_k:
+        # Not yet at capacity, always save
+        should_save = True
+    elif val_f1 > file_scores[-1][1]:
+        # Better than the worst model in top-K
+        should_save = True
+        # Remove the worst model
+        worst_file = file_scores[-1][0]
+        os.remove(worst_file)
+        print(f"[Top-{top_k}] Removed worse model: {os.path.basename(worst_file)} (F1: {file_scores[-1][1]:.4f})")
+    
+    if should_save:
+        print(f"[Top-{top_k}] Generating test logits for ensemble learning...")
+        
+        # Load test data
+        from my_lib.data_module import get_val_transforms
+        from torch.utils.data import Dataset, DataLoader
+        from PIL import Image
+        
+        class TestDataset(Dataset):
+            def __init__(self, test_dir, transform=None):
+                self.test_dir = test_dir
+                self.transform = transform
+                self.image_files = sorted([
+                    f for f in os.listdir(test_dir)
+                    if f.lower().endswith(('.png', '.jpg', '.jpeg'))
+                ])
+            
+            def __len__(self):
+                return len(self.image_files)
+            
+            def __getitem__(self, idx):
+                img_path = os.path.join(self.test_dir, self.image_files[idx])
+                image = np.array(Image.open(img_path).convert('RGB'))
+                if self.transform:
+                    transformed = self.transform(image=image)
+                    image = transformed['image']
+                return image
+        
+        # Create test dataloader
+        test_transform = get_val_transforms(img_size=img_size)
+        test_dataset = TestDataset(test_dir, transform=test_transform)
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=True
+        )
+        
+        # Generate logits
+        model.eval()
+        model.to(device)
+        all_logits = []
+        
+        with torch.no_grad():
+            for inputs in test_loader:
+                inputs = inputs.to(device)
+                with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                    logits = model(inputs)
+                all_logits.append(logits.cpu().numpy())
+        
+        # Save logits
+        logits_array = np.concatenate(all_logits, axis=0)
+        np.save(filepath, logits_array)
+        
+        print(f"[Top-{top_k}] Saved test logits: {filename} (shape: {logits_array.shape})")
+        print(f"[Top-{top_k}] Current rank: {len([f for f, s in file_scores if s >= val_f1]) + 1}/{len(file_scores) + 1}")
+    else:
+        print(f"[Top-{top_k}] Model (F1: {val_f1:.4f}) did not qualify for top-{top_k} (threshold: {file_scores[-1][1]:.4f})")
 
 
 def _log_experiment_to_csv(
@@ -889,6 +1079,9 @@ def semi_supervised_self_cleaning(
 ):
     """
     Train multiple models and save their predictions (logits and labels) for self-cleaning.
+    
+    Returns the best overall model (highest validation F1) among all trained models.
+    
     Args:
         model_class: Model class to instantiate (e.g., ResNet18)
         train_loader: DataLoader for training data
@@ -901,6 +1094,10 @@ def semi_supervised_self_cleaning(
         weight_decay: Weight decay
         l1_lambda: L1 regularization
         l2_lambda: L2 regularization
+    
+    Returns:
+        tuple: (best_model, best_history) - The model with the highest validation F1
+               across all training runs and its corresponding training history
     """
     import torch
     import numpy as np
@@ -909,8 +1106,11 @@ def semi_supervised_self_cleaning(
 
     os.makedirs(output_folder, exist_ok=True)
 
-    last_model = None
-    last_history = None
+    # Track the best overall model across all training runs
+    best_overall_metric = float("-inf")
+    best_overall_model = None
+    best_overall_history = None
+    best_overall_model_idx = 0
 
     for i in range(num_models):
         print(f"\n[Self-Cleaning] Training model {i+1}/{num_models}")
@@ -966,6 +1166,14 @@ def semi_supervised_self_cleaning(
                 f"(Val F1={best_metric:.4f})"
             )
 
+        # Track best overall model across all models
+        if best_metric > best_overall_metric:
+            best_overall_metric = best_metric
+            best_overall_model = copy.deepcopy(model)
+            best_overall_history = copy.deepcopy(history)
+            best_overall_model_idx = i + 1
+            print(f"[Self-Cleaning] New best overall model: Model {i+1} (Val F1={best_metric:.4f})")
+
         # Save predictions (logits and labels) on validation set
         model.eval()
         all_logits = []
@@ -986,8 +1194,7 @@ def semi_supervised_self_cleaning(
         else:
             print("[Self-Cleaning] Validation loader empty. No logits/labels saved.")
 
-        last_model = model
-        last_history = history
-
     print(f"\nSelf-cleaning predictions saved for {num_models} models in '{output_folder}'")
-    return last_model, last_history
+    print(f"[Self-Cleaning] Best overall model: Model {best_overall_model_idx} (Val F1={best_overall_metric:.4f})")
+    
+    return best_overall_model, best_overall_history
