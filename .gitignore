@@ -15,7 +15,9 @@ runs/
 # Ignora i modelli salvati
 *.pt
 *.pth
+*.npy
 models/
+logits_folder/
 
 # Ignora output e dataset
 predictions.csv

@@ -295,8 +295,15 @@ def run_experiment(
             - freeze_backbone (bool): Freeze ResNet backbone (default: False)
             - dropout (float): Dropout rate before classifier (default: 0.0)
 
+        Hyperparameter flags for self-cleaning (inside hyperparams_dict):
+            - use_self_cleaning (bool): Run semi-supervised self-cleaning instead of full training.
+            - self_cleaning_models (int): Number of models to train during self-cleaning.
+            - self_cleaning_folder (str): Directory where logits/labels numpy files will be stored.
+
     Returns:
-        tuple: (trained_model, training_history, dataset_info)
+        tuple: (trained_model, training_history, dataset_info). When `use_self_cleaning`
+        is True, returns the last self-cleaning model (restored to best epoch), its
+        training history, and dataset_info.
     """
     # Set defaults for hyperparams_dict
     default_hyperparams = {
@@ -316,6 +323,9 @@ def run_experiment(
         "evaluation_metric": "val_f1",
         "seed": 42,
         "verbose": 1,
+        "use_self_cleaning": False,
+        "self_cleaning_models": 3,
+        "self_cleaning_folder": "self_cleaning_predictions",
     }
     if hyperparams_dict is None:
         hyperparams_dict = {}
@@ -431,32 +441,54 @@ def run_experiment(
             print("[Info] TensorBoard disabled in hyperparameters")
 
     # =========================================================================
-    # 4. Train Model
+    # 4. Train Model or Run Self-Cleaning
     # =========================================================================
-    print("\n" + "=" * 60)
-    print("TRAINING")
-    print("=" * 60)
+    use_self_cleaning = hyperparams.get("use_self_cleaning", False)
+    self_cleaning_models = hyperparams.get("self_cleaning_models", 3)
+    self_cleaning_folder = hyperparams.get("self_cleaning_folder", "self_cleaning_predictions")
 
-    model, history = fit(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        epochs=epochs,
-        criterion=criterion,
-        optimizer=optimizer,
-        scaler=scaler,
-        device=device,
-        l1_lambda=l1_lambda,
-        l2_lambda=l2_lambda,
-        patience=patience,
-        evaluation_metric=evaluation_metric,
-        mode="max",
-        restore_best_weights=True,
-        writer=writer,
-        verbose=verbose,
-        experiment_name=experiment_name,
-    )
-
+    if use_self_cleaning:
+        print("\n" + "=" * 60)
+        print("SEMI-SUPERVISED SELF-CLEANING MODE")
+        print("=" * 60)
+        model, history = semi_supervised_self_cleaning(
+            lambda: ResNet18(model_config),
+            train_loader,
+            val_loader,
+            device,
+            num_models=self_cleaning_models,
+            output_folder=self_cleaning_folder,
+            epochs=epochs,
+            lr=lr,
+            weight_decay=weight_decay,
+            l1_lambda=l1_lambda,
+            l2_lambda=l2_lambda,
+        )
+        # Return last trained model and its history for compatibility with notebooks
+        return model, history, dataset_info
+    else:
+        print("\n" + "=" * 60)
+        print("TRAINING")
+        print("=" * 60)
+        model, history = fit(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            epochs=epochs,
+            criterion=criterion,
+            optimizer=optimizer,
+            scaler=scaler,
+            device=device,
+            l1_lambda=l1_lambda,
+            l2_lambda=l2_lambda,
+            patience=patience,
+            evaluation_metric=evaluation_metric,
+            mode="max",
+            restore_best_weights=True,
+            writer=writer,
+            verbose=verbose,
+            experiment_name=experiment_name,
+        )
     # =========================================================================
     # 5. Final Summary
     # =========================================================================
@@ -837,3 +869,125 @@ def run_inference(
     print(df["label"].value_counts())
 
     return df
+
+
+################################################################################
+# Semi-Supervised Self-Cleaning Function
+################################################################################
+def semi_supervised_self_cleaning(
+    model_class,
+    train_loader,
+    val_loader,
+    device,
+    num_models=3,
+    output_folder="self_cleaning_predictions",
+    epochs=5,
+    lr=1e-4,
+    weight_decay=1e-4,
+    l1_lambda=0.0,
+    l2_lambda=0.0,
+):
+    """
+    Train multiple models and save their predictions (logits and labels) for self-cleaning.
+    Args:
+        model_class: Model class to instantiate (e.g., ResNet18)
+        train_loader: DataLoader for training data
+        val_loader: DataLoader for validation data
+        device: torch.device
+        num_models: Number of models to train
+        output_folder: Folder to save logits and labels
+        epochs: Training epochs per model
+        lr: Learning rate
+        weight_decay: Weight decay
+        l1_lambda: L1 regularization
+        l2_lambda: L2 regularization
+    """
+    import torch
+    import numpy as np
+    import os
+    import copy
+
+    os.makedirs(output_folder, exist_ok=True)
+
+    last_model = None
+    last_history = None
+
+    for i in range(num_models):
+        print(f"\n[Self-Cleaning] Training model {i+1}/{num_models}")
+        model = model_class()
+        model = model.to(device)
+        criterion = torch.nn.CrossEntropyLoss()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+
+        # Mirror fit() history structure so notebooks can plot the same keys
+        history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
+        best_metric = float("-inf")
+        best_state = None
+        best_epoch = 0
+
+        # Simple training loop
+        for epoch in range(epochs):
+            train_loss, train_f1 = train_one_epoch(
+                model,
+                train_loader,
+                criterion,
+                optimizer,
+                scaler,
+                device,
+                l1_lambda,
+                l2_lambda,
+            )
+            val_loss, val_f1 = validate_one_epoch(model, val_loader, criterion, device)
+
+            history["train_loss"].append(train_loss)
+            history["val_loss"].append(val_loss)
+            history["train_f1"].append(train_f1)
+            history["val_f1"].append(val_f1)
+
+            # Select best based on validation F1 to match main training behavior
+            if val_f1 > best_metric:
+                best_metric = val_f1
+                best_state = copy.deepcopy(model.state_dict())
+                best_epoch = epoch + 1
+
+            # Mirror standard training prints
+            print(
+                f"Model {i+1}/{num_models} | Epoch {epoch+1:3d}/{epochs} | "
+                f"Train: Loss={train_loss:.4f}, F1 Score={train_f1:.4f} | "
+                f"Val: Loss={val_loss:.4f}, F1 Score={val_f1:.4f}"
+            )
+
+        # Restore best epoch weights before saving logits
+        if best_state is not None:
+            model.load_state_dict(best_state)
+            print(
+                f"[Self-Cleaning] Model {i+1} restored to best epoch {best_epoch} "
+                f"(Val F1={best_metric:.4f})"
+            )
+
+        # Save predictions (logits and labels) on validation set
+        model.eval()
+        all_logits = []
+        all_labels = []
+        with torch.no_grad():
+            for inputs, targets in val_loader:
+                inputs = inputs.to(device)
+                with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                    logits = model(inputs)
+                all_logits.append(logits.cpu().numpy())
+                all_labels.append(targets.cpu().numpy())
+        if all_logits and all_labels:
+            logits_arr = np.concatenate(all_logits)
+            labels_arr = np.concatenate(all_labels)
+            np.save(os.path.join(output_folder, f"model_{i+1}_logits.npy"), logits_arr)
+            np.save(os.path.join(output_folder, f"model_{i+1}_labels.npy"), labels_arr)
+            print(f"Saved logits and labels for model {i+1} in {output_folder}")
+        else:
+            print("[Self-Cleaning] Validation loader empty. No logits/labels saved.")
+
+        last_model = model
+        last_history = history
+
+    print(f"\nSelf-cleaning predictions saved for {num_models} models in '{output_folder}'")
+    return last_model, last_history
