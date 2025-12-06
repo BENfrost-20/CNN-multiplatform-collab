@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
+import torchvision.transforms.v2 as transforms
 from sklearn.model_selection import StratifiedShuffleSplit
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
@@ -151,75 +152,6 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
             )
 
     print(f"Done! All results in '{output_root}'")
-
-
-def make_split(train_ds, val_pct):
-    """
-    Performs stratified train-validation split on a dataset.
-
-    Uses StratifiedShuffleSplit to ensure that the class distribution is preserved
-    in both train and validation sets. This is important for imbalanced datasets.
-
-    Args:
-        train_ds: PyTorch Dataset object with 'targets' or 'labels' attribute
-        val_pct: Validation percentage (e.g., 0.2 for 20%)
-
-    Returns:
-        Tuple of (train_subset, val_subset) as PyTorch Subset objects
-
-    Raises:
-        AttributeError: If dataset doesn't have 'targets' or 'labels' attribute
-    """
-    # Extract targets/labels from the dataset
-    if hasattr(train_ds, "targets"):
-        targets = train_ds.targets
-    elif hasattr(train_ds, "labels"):
-        targets = train_ds.labels
-    else:
-        raise AttributeError(
-            "Dataset must have 'targets' or 'labels' attribute for stratified split."
-        )
-
-    indices = list(range(len(train_ds)))
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_pct, random_state=42)
-    train_idx, val_idx = next(sss.split(indices, targets))
-    train_subset = torch.utils.data.Subset(train_ds, train_idx)
-    val_subset = torch.utils.data.Subset(train_ds, val_idx)
-    return train_subset, val_subset
-
-
-def make_loader(ds, batch_size, shuffle, drop_last):
-    """
-    Creates an optimized PyTorch DataLoader with performance configurations.
-
-    Automatically configures the number of worker processes based on CPU availability
-    and enables GPU memory pinning for faster data transfer.
-
-    Args:
-        ds: PyTorch Dataset or Subset to load
-        batch_size: Number of samples per batch
-        shuffle: Whether to shuffle data (usually True for training)
-        drop_last: Whether to drop incomplete final batch
-
-    Returns:
-        DataLoader object with optimized settings
-    """
-
-    # Determine optimal number of workers (0 for Windows, CPU count for Unix)
-    import os
-
-    num_workers = 0 if os.name == "nt" else min(4, os.cpu_count() or 1)
-
-    # Create DataLoader with performance optimizations
-    return DataLoader(
-        ds,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        drop_last=drop_last,
-        num_workers=num_workers,
-        pin_memory=True,  # Faster GPU transfer
-        prefetch_factor=4,  # Load 4 batches ahead
-    )
 
 
 # =============================================================================
@@ -385,6 +317,7 @@ def preprocess_images(
     remove_bg: bool = True,
     blur_ksize: int = 5,
     remove_specs: bool = True,
+    tissue_threshold: float = 0.025,
     mean: list = None,
     std: list = None,
 ):
@@ -403,6 +336,7 @@ def preprocess_images(
        - Pads to be divisible by tile_size
        - Converts to RGB
        - Extracts tiles
+       - Filters out background-only tiles (keeps only tiles with sufficient tissue)
        - Normalizes tiles
        - Saves as .pt file (torch tensor)
     5. Copies the labels CSV to output directory
@@ -420,6 +354,7 @@ def preprocess_images(
         remove_bg: Whether to remove background (default True)
         blur_ksize: Kernel size for Gaussian blur in background removal (default 5, must be odd)
         remove_specs: Whether to remove small isolated specs/noise (default True)
+        tissue_threshold: Minimum fraction of non-background pixels to keep tile (default 0.05 = 5%)
         mean: RGB means for normalization (default ImageNet)
         std: RGB stds for normalization (default ImageNet)
 
@@ -463,7 +398,7 @@ def preprocess_images(
     # Compute mean and std if not provided
     if mean is None or std is None:
         print("\n=== Computing dataset mean and std ===")
-        print("This requires processing all images once...")
+        print("Sampling up to 100 images for statistics estimation...")
 
         # Collect statistics using Welford's online algorithm for numerical stability
         # This avoids loading all data into memory at once
@@ -471,9 +406,17 @@ def preprocess_images(
         mean_accum = np.zeros(3, dtype=np.float64)
         m2_accum = np.zeros(3, dtype=np.float64)
 
+        max_samples = 100
+        samples_processed = 0
+
         for _, row in tqdm(
-            labels_df.iterrows(), total=len(labels_df), desc="Computing statistics"
+            labels_df.iterrows(),
+            total=min(len(labels_df), max_samples),
+            desc="Computing statistics",
         ):
+            if samples_processed >= max_samples:
+                break
+
             filename = row["sample_index"]
             if filename in exclude_set:
                 continue
@@ -514,6 +457,8 @@ def preprocess_images(
                             delta2 = pixel - mean_accum
                             m2_accum += delta * delta2
 
+                samples_processed += 1
+
             except Exception:
                 continue
 
@@ -523,7 +468,12 @@ def preprocess_images(
             variance = m2_accum / count
             std = np.sqrt(variance).astype(np.float32)
 
-            print(f"Computed from {count} pixels across all training images")
+            # Add small epsilon to prevent division by zero
+            std = np.maximum(std, 1e-6)
+
+            print(
+                f"Computed from {count} pixels across {samples_processed} training images"
+            )
             print(f"Mean: {mean}")
             print(f"Std:  {std}")
         else:
@@ -542,6 +492,8 @@ def preprocess_images(
         "processed": 0,
         "excluded": 0,
         "failed": 0,
+        "total_tiles": 0,
+        "pruned_tiles": 0,
     }
 
     print(f"\nPreprocessing images from {input_dir}...")
@@ -549,6 +501,9 @@ def preprocess_images(
     print(f"Tile size: {tile_size}x{tile_size}, Stride: {stride}")
     print(f"Background removal: {'enabled' if remove_bg else 'disabled'}")
     print(f"Spec removal: {'enabled' if remove_specs else 'disabled'}")
+    print(
+        f"Tissue threshold: {tissue_threshold * 100:.1f}% (tiles with less tissue will be pruned)"
+    )
     print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
 
     for _, row in tqdm(labels_df.iterrows(), total=len(labels_df), desc="Processing"):
@@ -590,16 +545,30 @@ def preprocess_images(
             # Convert BGR to RGB
             image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-            # Extract tiles
+            # Extract tiles and filter out background-only tiles
             h, w = image.shape[:2]
             tiles = []
             for y in range(0, h - tile_size + 1, stride):
                 for x in range(0, w - tile_size + 1, stride):
                     tile = image[y : y + tile_size, x : x + tile_size]
-                    tiles.append(tile)
+
+                    # Check tissue content (white background is 255, 255, 255)
+                    # Compute fraction of non-white pixels
+                    white_mask = np.all(tile >= 250, axis=-1)  # Pixels close to white
+                    tissue_fraction = 1.0 - (
+                        np.sum(white_mask) / (tile_size * tile_size)
+                    )
+
+                    stats["total_tiles"] += 1
+
+                    # Keep tile only if it has sufficient tissue
+                    if tissue_fraction >= tissue_threshold:
+                        tiles.append(tile)
+                    else:
+                        stats["pruned_tiles"] += 1
 
             if len(tiles) == 0:
-                print(f"\nWarning: No tiles extracted from {filename}")
+                print(f"\nWarning: No tissue tiles found in {filename} (all pruned)")
                 stats["failed"] += 1
                 continue
 
@@ -641,6 +610,12 @@ def preprocess_images(
     print(f"Processed: {stats['processed']}")
     print(f"Excluded: {stats['excluded']}")
     print(f"Failed: {stats['failed']}")
+    print("\nTile Statistics:")
+    print(f"Total tiles extracted: {stats['total_tiles']}")
+    print(
+        f"Background tiles pruned: {stats['pruned_tiles']} ({stats['pruned_tiles'] / max(stats['total_tiles'], 1) * 100:.1f}%)"
+    )
+    print(f"Tissue tiles kept: {stats['total_tiles'] - stats['pruned_tiles']}")
     print(f"\nNormalization used - Mean: {mean.tolist()}, Std: {std.tolist()}")
 
     return stats
@@ -667,13 +642,19 @@ class TiledImageDataset(Dataset):
         self,
         data_dir: str,
         labels_csv: str,
+        training: bool = True,
+        augment_prob: float = 0.8,
     ):
         """
         Args:
             data_dir: Path to directory with preprocessed .pt files
             labels_csv: Path to labels CSV file
+            training: If True, apply aggressive augmentation during __getitem__
+            augment_prob: Probability of applying augmentation (default 0.8)
         """
         self.data_dir = data_dir
+        self.training = training
+        self.augment_prob = augment_prob
 
         # Load labels
         labels_df = pd.read_csv(labels_csv)
@@ -683,6 +664,36 @@ class TiledImageDataset(Dataset):
         self.label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
         self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
         self.num_classes = len(unique_labels)
+
+        # Setup aggressive augmentation for training
+        if self.training:
+            self.augmentation = transforms.Compose(
+                [
+                    # Geometric transforms
+                    transforms.RandomHorizontalFlip(p=0.5),
+                    transforms.RandomVerticalFlip(p=0.5),
+                    transforms.RandomRotation(
+                        degrees=180
+                    ),  # H&E slides can be at any angle
+                    # Color augmentation (critical for histopathology - staining variations)
+                    transforms.ColorJitter(
+                        brightness=0.3,  # Staining intensity variation
+                        contrast=0.3,  # Scanner/staining differences
+                        saturation=0.3,  # H&E saturation varies
+                        hue=0.02,  # Small hue shift for stain variation
+                    ),
+                    # Advanced transforms
+                    transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.5),
+                    transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
+                    transforms.RandomAffine(
+                        degrees=0,
+                        translate=(0.1, 0.1),  # Slight translations
+                        scale=(0.9, 1.1),  # Slight zoom
+                    ),
+                ]
+            )
+        else:
+            self.augmentation = None
 
         # Build samples list (only files that exist)
         self.samples = []
@@ -704,7 +715,21 @@ class TiledImageDataset(Dataset):
         pt_path, label = self.samples[idx]
 
         # Load pre-computed tiles (already normalized)
-        tiles = torch.load(pt_path)
+        tiles = torch.load(pt_path)  # Shape: (N_tiles, 3, H, W)
+
+        # Apply aggressive augmentation during training
+        if (
+            self.training
+            and self.augmentation is not None
+            and random.random() < self.augment_prob
+        ):
+            # Apply same augmentation to all tiles from this image
+            augmented_tiles = []
+            for tile in tiles:
+                # Apply transforms to individual tile
+                augmented_tile = self.augmentation(tile)
+                augmented_tiles.append(augmented_tile)
+            tiles = torch.stack(augmented_tiles, dim=0)
 
         return tiles, label
 
@@ -922,6 +947,7 @@ def prepare_tiled_dataloaders(
     labels_csv: str = None,
     batch_size: int = 1,
     val_split: float = 0.2,
+    augment_prob: float = 0.8,
     seed: int = 42,
 ):
     """
@@ -937,6 +963,7 @@ def prepare_tiled_dataloaders(
         labels_csv: Path to labels CSV (default: data_dir/../train_labels_clean.csv)
         batch_size: Batch size (default 1 since tile count varies)
         val_split: Fraction of data to use for validation
+        augment_prob: Probability of applying augmentation to training samples (default 0.8)
         seed: Random seed for reproducibility
 
     Returns:
@@ -946,21 +973,29 @@ def prepare_tiled_dataloaders(
     if labels_csv is None:
         labels_csv = os.path.join(os.path.dirname(data_dir), "train_labels_clean.csv")
 
-    # Create full dataset for splitting
-    full_dataset = TiledImageDataset(
+    # Create datasets - train with augmentation, val without
+    train_dataset = TiledImageDataset(
         data_dir=data_dir,
         labels_csv=labels_csv,
+        training=True,
+        augment_prob=augment_prob,
     )
 
-    # Stratified split
-    targets = full_dataset.targets
-    indices = list(range(len(full_dataset)))
+    val_dataset = TiledImageDataset(
+        data_dir=data_dir,
+        labels_csv=labels_csv,
+        training=False,  # No augmentation for validation
+    )
+
+    # Stratified split using indices from train_dataset
+    targets = train_dataset.targets
+    indices = list(range(len(train_dataset)))
     sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
     train_idx, val_idx = next(sss.split(indices, targets))
 
     # Create subsets
-    train_subset = torch.utils.data.Subset(full_dataset, train_idx)
-    val_subset = torch.utils.data.Subset(full_dataset, val_idx)
+    train_subset = torch.utils.data.Subset(train_dataset, train_idx)
+    val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
     # Create DataLoaders with custom collate function
     num_workers = max(2, min(4, os.cpu_count() or 2))
@@ -985,14 +1020,17 @@ def prepare_tiled_dataloaders(
 
     # Dataset info
     dataset_info = {
-        "num_classes": full_dataset.num_classes,
-        "label_to_idx": full_dataset.label_to_idx,
-        "idx_to_label": full_dataset.idx_to_label,
+        "num_classes": train_dataset.num_classes,
+        "label_to_idx": train_dataset.label_to_idx,
+        "idx_to_label": train_dataset.idx_to_label,
         "train_size": len(train_idx),
         "val_size": len(val_idx),
+        "augmentation": "enabled" if augment_prob > 0 else "disabled",
     }
 
     print("\n=== Tiled DataLoaders Ready ===")
-    print(f"Train: {len(train_idx)} samples, Val: {len(val_idx)} samples")
+    print(
+        f"Train: {len(train_idx)} samples (augmentation: {augment_prob * 100:.0f}%), Val: {len(val_idx)} samples"
+    )
 
     return train_loader, val_loader, dataset_info

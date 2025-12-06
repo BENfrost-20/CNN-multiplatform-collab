@@ -14,7 +14,7 @@ except (ImportError, AttributeError):
     SummaryWriter = None
 
 from my_lib.data_module import prepare_tiled_dataloaders
-from my_lib.model import PhikonABMIL
+from my_lib.model import ResNet50ABMIL
 from my_lib.utils import log_metrics_to_tensorboard
 
 
@@ -61,36 +61,48 @@ def train_one_epoch(
         # Clear gradients from previous step
         optimizer.zero_grad(set_to_none=True)
 
-        # Forward pass with mixed precision (if CUDA available)
-        with torch.amp.autocast(
-            device_type=device.type, enabled=(device.type == "cuda")
-        ):
-            logits = model(inputs)
-            loss = criterion(logits, targets)
+        # Forward pass - DISABLE mixed precision to prevent FP16 NaN issues
+        # with torch.amp.autocast(
+        #     device_type=device.type, enabled=(device.type == "cuda")
+        # ):
+        logits = model(inputs)
+        loss = criterion(logits, targets)
 
-            # Add L1 and L2 regularization (only on trainable params)
-            if l1_lambda > 0 or l2_lambda > 0:
-                l1_norm = sum(
-                    p.abs().sum() for p in model.parameters() if p.requires_grad
-                )
-                l2_norm = sum(
-                    p.pow(2).sum() for p in model.parameters() if p.requires_grad
-                )
-                loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
+        # Add L1 and L2 regularization (only on trainable params)
+        if l1_lambda > 0 or l2_lambda > 0:
+            l1_norm = sum(p.abs().sum() for p in model.parameters() if p.requires_grad)
+            l2_norm = sum(p.pow(2).sum() for p in model.parameters() if p.requires_grad)
+            loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
 
-        # Backward pass with gradient scaling
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
+        # Backward pass - no gradient scaling needed without mixed precision
+        loss.backward()
+
+        # Gradient clipping to prevent exploding gradients
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+        optimizer.step()
+        # scaler.update()  # Not needed without mixed precision
+
+        # Check for NaN loss
+        loss_value = loss.item()
+        if np.isnan(loss_value) or np.isinf(loss_value):
+            print(f"Warning: NaN/Inf loss detected at batch {batch_idx}")
+            continue
 
         # Accumulate metrics
-        running_loss += loss.item() * batch_size
+        running_loss += loss_value * batch_size
         n_samples += batch_size
         predictions = logits.argmax(dim=1)
         all_predictions.append(predictions.cpu().numpy())
         all_targets.append(targets.cpu().numpy())
 
     # Calculate epoch metrics
+    if n_samples == 0:
+        print(
+            "Warning: All training batches had NaN/Inf loss - returning fallback values"
+        )
+        return float("inf"), 0.0
+
     epoch_loss = running_loss / n_samples
     epoch_f1 = f1_score(
         np.concatenate(all_targets), np.concatenate(all_predictions), average="weighted"
@@ -125,32 +137,55 @@ def validate_one_epoch(model, val_loader, criterion, device):
 
     # Disable gradient computation for validation
     with torch.no_grad():
-        for inputs, targets in val_loader:
+        for batch_idx, (inputs, targets) in enumerate(val_loader):
             # Handle both tensor inputs and list of tensors (MIL)
             if isinstance(inputs, list):
                 inputs = [x.to(device) for x in inputs]
                 batch_size = len(inputs)
+                # Debug first batch
+                if batch_idx == 0:
+                    first_tiles = inputs[0]
+                    print(
+                        f"First val batch - tiles shape: {first_tiles.shape}, stats: min={first_tiles.min():.3f}, max={first_tiles.max():.3f}, mean={first_tiles.mean():.3f}"
+                    )
             else:
                 inputs = inputs.to(device)
                 batch_size = inputs.size(0)
 
             targets = targets.to(device)
 
-            # Forward pass with mixed precision (if CUDA available)
-            with torch.amp.autocast(
-                device_type=device.type, enabled=(device.type == "cuda")
-            ):
-                logits = model(inputs)
-                loss = criterion(logits, targets)
+            # Forward pass - DISABLE mixed precision to prevent FP16 NaN issues
+            # with torch.amp.autocast(
+            #     device_type=device.type, enabled=(device.type == "cuda")
+            # ):
+            logits = model(inputs)
+            loss = criterion(logits, targets)
+
+            # Debug first batch
+            if batch_idx == 0:
+                print(f"First val logits: {logits[0]}, target: {targets[0]}")
+                print(f"First val loss: {loss.item()}")
+
+            # Check for NaN loss
+            loss_value = loss.item()
+            if np.isnan(loss_value) or np.isinf(loss_value):
+                print("Warning: NaN/Inf loss detected in validation")
+                continue
 
             # Accumulate metrics
-            running_loss += loss.item() * batch_size
+            running_loss += loss_value * batch_size
             n_samples += batch_size
             predictions = logits.argmax(dim=1)
             all_predictions.append(predictions.cpu().numpy())
             all_targets.append(targets.cpu().numpy())
 
     # Calculate epoch metrics
+    if n_samples == 0:
+        print(
+            "Warning: All validation batches had NaN/Inf loss - returning fallback values"
+        )
+        return float("inf"), 0.0
+
     epoch_loss = running_loss / n_samples
     epoch_accuracy = f1_score(
         np.concatenate(all_targets), np.concatenate(all_predictions), average="weighted"
@@ -295,15 +330,14 @@ def run_experiment(
     model_params_dict: dict = None,
 ):
     """
-    Complete training pipeline for PhikonABMIL: load tiled data, train model, log metrics, save best model.
+    Complete training pipeline for ResNet50ABMIL: load tiled data, train model, log metrics, save best model.
+
+    NOTE: Data must be preprocessed first using preprocess_images() to generate .pt files.
 
     Args:
         hyperparams_dict: Dictionary containing training hyperparameters:
-            - experiment_name (str): Name for the experiment (default: "phikon_abmil")
-            - data_dir (str): Root data directory (default: "data")
-            - classification_json (str): Path to JSON with shrek/blob classification
-            - tile_size (int): Tile size for Phikon-v2 (default: 224)
-            - half_step (bool): Use 50% overlapping tiles (default: False)
+            - experiment_name (str): Name for the experiment (default: "resnet50_abmil")
+            - data_dir (str): Directory with preprocessed .pt files (default: "data")
             - batch_size (int): Training batch size (default: 1, recommended for MIL)
             - val_split (float): Fraction for validation set (default: 0.2)
             - epochs (int): Maximum training epochs (default: 5)
@@ -316,23 +350,21 @@ def run_experiment(
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
 
-        model_params_dict: Dictionary containing PhikonABMIL constructor parameters:
+        model_params_dict: Dictionary containing ResNet50ABMIL constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
             - attention_hidden_dim (int): Hidden dimension for attention (default: 256)
             - classifier_hidden_dim (int): Hidden dimension for classifier (default: 256)
             - dropout (float): Dropout rate (default: 0.25)
-            - freeze_backbone (bool): Freeze Phikon-v2 backbone (default: True)
+            - freeze_backbone (bool): Freeze ResNet50 backbone (default: True)
+            - pretrained (bool): Use ImageNet pretrained weights (default: True)
 
     Returns:
         tuple: (trained_model, training_history, dataset_info)
     """
     # Set defaults for hyperparams_dict
     default_hyperparams = {
-        "experiment_name": "phikon_abmil",
-        "data_dir": "data",
-        "classification_json": "manual_fix_classification_report.json",
-        "tile_size": 224,
-        "half_step": False,
+        "experiment_name": "resnet50_abmil",
+        "data_dir": "data/train_data_clean",
         "batch_size": 1,  # MIL typically uses batch_size=1
         "val_split": 0.2,
         "epochs": 5,
@@ -349,13 +381,14 @@ def run_experiment(
         hyperparams_dict = {}
     hyperparams = {**default_hyperparams, **hyperparams_dict}
 
-    # Set defaults for model_params_dict (PhikonABMIL params)
+    # Set defaults for model_params_dict (ResNet50ABMIL params)
     default_model_params = {
         "num_classes": 4,
         "attention_hidden_dim": 256,
         "classifier_hidden_dim": 256,
         "dropout": 0.25,
         "freeze_backbone": True,
+        "pretrained": True,
     }
     if model_params_dict is None:
         model_params_dict = {}
@@ -364,9 +397,6 @@ def run_experiment(
     # Extract hyperparameters for convenience
     experiment_name = hyperparams["experiment_name"]
     data_dir = hyperparams["data_dir"]
-    classification_json = hyperparams["classification_json"]
-    tile_size = hyperparams["tile_size"]
-    half_step = hyperparams["half_step"]
     batch_size = hyperparams["batch_size"]
     val_split = hyperparams["val_split"]
     epochs = hyperparams["epochs"]
@@ -409,17 +439,13 @@ def run_experiment(
 
     train_loader, val_loader, dataset_info = prepare_tiled_dataloaders(
         data_dir=data_dir,
-        classification_json=classification_json,
-        tile_size=tile_size,
-        half_step=half_step,
         batch_size=batch_size,
         val_split=val_split,
-        exclude_shreks=True,
         seed=seed,
     )
 
     # =========================================================================
-    # 2. Create PhikonABMIL Model
+    # 2. Create ResNet50ABMIL Model
     # =========================================================================
     print("\n" + "=" * 60)
     print("CREATING MODEL")
@@ -431,13 +457,13 @@ def run_experiment(
         **model_params,
     }
 
-    model = PhikonABMIL(model_config)
+    model = ResNet50ABMIL(model_config)
     model = model.to(device)
 
     # Count parameters (only trainable ones matter since backbone is frozen)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print("Model: PhikonABMIL (Phikon-v2 backbone)")
+    print("Model: ResNet50ABMIL (ResNet50 backbone)")
     print(f"Total parameters: {total_params:,}")
     print(f"Trainable parameters: {trainable_params:,}")
     print(f"Backbone frozen: {model_params['freeze_backbone']}")
@@ -505,7 +531,7 @@ def run_experiment(
     best_epoch = history["val_f1"].index(best_val_f1) + 1
     print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
 
-    # Save the model using PhikonABMIL's save_checkpoint method
+    # Save the model using ResNet50ABMIL's save_checkpoint method
     checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
     model.save_checkpoint(
         checkpoint_path,
@@ -625,7 +651,7 @@ def _log_experiment_to_csv(
 
 class TiledTestDataset(torch.utils.data.Dataset):
     """
-    Test dataset for PhikonABMIL models.
+    Test dataset for ResNet50ABMIL models.
     Returns tiled images for WSI processing.
     """
 
@@ -633,16 +659,15 @@ class TiledTestDataset(torch.utils.data.Dataset):
         """
         Args:
             test_dir: Path to the folder containing test images
-            tile_size: Size of each tile (default 224 for Phikon-v2)
+            tile_size: Size of each tile (default 224 for ResNet50)
             half_step: If True, use 50% overlap (stride=112)
         """
         import cv2
 
-        from my_lib.data_module import PhikonTilingPreprocessing
-
         self.test_dir = test_dir
         self.cv2 = cv2
-        self.tiling = PhikonTilingPreprocessing(img_size=tile_size, half_step=half_step)
+        self.tile_size = tile_size
+        self.stride = tile_size // 2 if half_step else tile_size
 
         # Get all image files (exclude masks)
         self.image_files = sorted(
@@ -676,9 +701,46 @@ class TiledTestDataset(torch.utils.data.Dataset):
         image = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
 
         # Process image into tiles: (N_tiles, 3, 224, 224)
-        tiles = self.tiling.process_image(image)
+        tiles = self._extract_tiles(image)
 
         return tiles, filename
+
+    def _extract_tiles(self, image):
+        """Extract tiles from image and normalize."""
+        h, w = image.shape[:2]
+
+        # Pad image to be divisible by tile_size
+        pad_h = (self.tile_size - h % self.tile_size) % self.tile_size
+        pad_w = (self.tile_size - w % self.tile_size) % self.tile_size
+
+        if pad_h > 0 or pad_w > 0:
+            image = np.pad(
+                image,
+                ((0, pad_h), (0, pad_w), (0, 0)),
+                mode="constant",
+                constant_values=255,  # White padding
+            )
+
+        h, w = image.shape[:2]
+        tiles = []
+
+        for y in range(0, h - self.tile_size + 1, self.stride):
+            for x in range(0, w - self.tile_size + 1, self.stride):
+                tile = image[y : y + self.tile_size, x : x + self.tile_size]
+
+                # Normalize to [0, 1]
+                tile = tile.astype(np.float32) / 255.0
+
+                # Convert to tensor (C, H, W)
+                tile = torch.from_numpy(tile).permute(2, 0, 1)
+                tiles.append(tile)
+
+        # Stack into (N_tiles, 3, H, W)
+        return (
+            torch.stack(tiles)
+            if tiles
+            else torch.zeros(1, 3, self.tile_size, self.tile_size)
+        )
 
     def _crop_black_borders(self, img, tol=10):
         """Removes black padding by finding the bounding box of non-black pixels."""
@@ -701,7 +763,7 @@ class TiledTestDataset(torch.utils.data.Dataset):
 
 
 # =============================================================================
-# Inference Function for PhikonABMIL
+# Inference Function for ResNet50ABMIL
 # =============================================================================
 
 
@@ -714,10 +776,10 @@ def run_inference(
     device: str = None,
 ):
     """
-    Load a trained PhikonABMIL model and run inference on the test set.
+    Load a trained ResNet50ABMIL model and run inference on the test set.
 
     This function:
-    1. Loads the PhikonABMIL model from a checkpoint
+    1. Loads the ResNet50ABMIL model from a checkpoint
     2. Creates TiledTestDataset for tile-based inference
     3. Runs inference on all test images
     4. Saves predictions to a CSV file
@@ -726,7 +788,7 @@ def run_inference(
         checkpoint_path: Path to the saved model checkpoint (.pt file)
         test_dir: Path to the test images directory
         output_csv: Path to save the predictions CSV
-        tile_size: Tile size for Phikon-v2 (default: 224)
+        tile_size: Tile size for ResNet50 (default: 224)
         half_step: Use overlapping tiles (default: False)
         device: Device to use ('cuda', 'mps', or 'cpu', auto-detected if None)
 
@@ -767,8 +829,8 @@ def run_inference(
     print(f"\nLoading checkpoint from: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location=device)
 
-    print("Loading PhikonABMIL model...")
-    model = PhikonABMIL(checkpoint["config"])
+    print("Loading ResNet50ABMIL model...")
+    model = ResNet50ABMIL(checkpoint["config"])
     model.attention.load_state_dict(checkpoint["attention_state_dict"])
     model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
 

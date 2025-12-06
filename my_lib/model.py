@@ -126,12 +126,12 @@ class GatedAttention(nn.Module):
         return weighted_sum, attention.squeeze(-1)
 
 
-class PhikonABMIL(nn.Module):
+class ResNet50ABMIL(nn.Module):
     """
-    Attention-Based Multiple Instance Learning (ABMIL) with Phikon-v2 backbone.
+    Attention-Based Multiple Instance Learning (ABMIL) with ResNet50 backbone.
 
     This model:
-    1. Uses Phikon-v2 as a frozen feature extractor for tiles
+    1. Uses ResNet50 as a feature extractor for tiles
     2. Applies gated attention to aggregate tile features into a bag representation
     3. Classifies the bag (WSI) using a simple MLP head
 
@@ -142,7 +142,8 @@ class PhikonABMIL(nn.Module):
         - attention_hidden_dim (int): Hidden dimension for attention (default: 256)
         - classifier_hidden_dim (int): Hidden dimension for classifier (default: 256)
         - dropout (float): Dropout rate (default: 0.25)
-        - freeze_backbone (bool): Freeze Phikon-v2 weights (default: True)
+        - freeze_backbone (bool): Freeze ResNet50 weights (default: True)
+        - pretrained (bool): Use ImageNet pretrained weights (default: True)
     """
 
     def __init__(self, config: dict):
@@ -154,12 +155,13 @@ class PhikonABMIL(nn.Module):
         classifier_hidden_dim = config.get("classifier_hidden_dim", 256)
         dropout = config.get("dropout", 0.25)
         freeze_backbone = config.get("freeze_backbone", True)
+        pretrained = config.get("pretrained", True)
 
-        # Phikon-v2 embedding dimension
-        self.embedding_dim = 1024  # ViT-L/14 output dimension
+        # ResNet50 embedding dimension
+        self.embedding_dim = 2048  # ResNet50 output dimension
 
-        # Load Phikon-v2 backbone
-        self._load_phikon_backbone(freeze_backbone)
+        # Load ResNet50 backbone
+        self._load_resnet_backbone(pretrained, freeze_backbone)
 
         # Gated Attention mechanism
         self.attention = GatedAttention(
@@ -176,44 +178,41 @@ class PhikonABMIL(nn.Module):
             nn.Linear(classifier_hidden_dim, num_classes),
         )
 
-    def _load_phikon_backbone(self, freeze: bool = True):
-        """Load Phikon-v2 model from HuggingFace."""
-        try:
-            from transformers import AutoModel
+    def _load_resnet_backbone(self, pretrained: bool = True, freeze: bool = True):
+        """Load ResNet50 model from torchvision."""
+        from torchvision.models import ResNet50_Weights, resnet50
 
-            self.backbone = AutoModel.from_pretrained("owkin/phikon-v2")
+        if pretrained:
+            weights = ResNet50_Weights.IMAGENET1K_V2
+            self.backbone = resnet50(weights=weights)
+            print("[ResNet50ABMIL] ResNet50 backbone loaded with ImageNet weights")
+        else:
+            self.backbone = resnet50(weights=None)
+            print("[ResNet50ABMIL] ResNet50 backbone loaded without pretrained weights")
 
-            if freeze:
-                for param in self.backbone.parameters():
-                    param.requires_grad = False
-                print("[PhikonABMIL] Phikon-v2 backbone loaded (frozen)")
-            else:
-                print("[PhikonABMIL] Phikon-v2 backbone loaded (trainable)")
+        # Remove the final classification layer (fc)
+        self.backbone = nn.Sequential(*list(self.backbone.children())[:-1])
 
-        except ImportError:
-            raise ImportError(
-                "transformers library required. Install with: uv add transformers"
-            )
+        if freeze:
+            for param in self.backbone.parameters():
+                param.requires_grad = False
+            print("[ResNet50ABMIL] ResNet50 backbone frozen")
+        else:
+            print("[ResNet50ABMIL] ResNet50 backbone trainable")
 
     def extract_features(self, tiles: torch.Tensor) -> torch.Tensor:
         """
-        Extract features from tiles using Phikon-v2.
+        Extract features from tiles using ResNet50.
 
         Args:
             tiles: (N_tiles, 3, 224, 224) - batch of tiles
 
         Returns:
-            features: (N_tiles, 1024) - tile embeddings
+            features: (N_tiles, 2048) - tile embeddings
         """
         with torch.no_grad() if not self.backbone.training else torch.enable_grad():
-            outputs = self.backbone(tiles)
-
-            # Use CLS token embedding
-            if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
-                features = outputs.pooler_output
-            else:
-                # Use CLS token from last hidden state
-                features = outputs.last_hidden_state[:, 0, :]
+            features = self.backbone(tiles)  # (N_tiles, 2048, 1, 1)
+            features = features.squeeze(-1).squeeze(-1)  # (N_tiles, 2048)
 
         return features
 
@@ -229,10 +228,10 @@ class PhikonABMIL(nn.Module):
             attention_weights: (N_tiles,) - attention weights for each tile
         """
         # Extract tile features
-        features = self.extract_features(tiles)  # (N_tiles, 1024)
+        features = self.extract_features(tiles)  # (N_tiles, 2048)
 
         # Apply attention to get bag representation
-        bag_repr, attention_weights = self.attention(features)  # (1024,), (N_tiles,)
+        bag_repr, attention_weights = self.attention(features)  # (2048,), (N_tiles,)
 
         # Classify bag
         logits = self.classifier(bag_repr)  # (num_classes,)
@@ -285,7 +284,7 @@ class PhikonABMIL(nn.Module):
         if not os.path.exists(os.path.dirname(path)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
 
-        # Save only attention and classifier weights (backbone is frozen and loaded from HF)
+        # Save only attention and classifier weights (backbone is frozen and loaded from torchvision)
         checkpoint = {
             "config": self.config,
             "attention_state_dict": self.attention.state_dict(),
@@ -293,7 +292,7 @@ class PhikonABMIL(nn.Module):
             "stats": extra_stats or {},
         }
         torch.save(checkpoint, path)
-        print(f"-> PhikonABMIL saved to {path}")
+        print(f"-> ResNet50ABMIL saved to {path}")
 
     @classmethod
     def load_from_checkpoint(cls, path: str, map_location=None):
