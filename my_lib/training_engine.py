@@ -290,6 +290,8 @@ def run_experiment(
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
             - stain_normalization (str): Stain normalization method: 'macenko', 'reinhard', or None (default: None)
+            - local (bool): If True, runs preprocessing on CPU during training (slower, saves disk). 
+                           If False, expects preprocessed data saved to disk (faster, uses more disk space). (default: True)
 
         model_params_dict: Dictionary containing model constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
@@ -326,6 +328,7 @@ def run_experiment(
         "seed": 42,
         "verbose": 1,
         "stain_normalization": None,
+        "local": True,  # Default to True for local development
         "use_self_cleaning": False,
         "self_cleaning_models": 3,
         "self_cleaning_folder": "self_cleaning_predictions",
@@ -363,6 +366,7 @@ def run_experiment(
     seed = hyperparams["seed"]
     verbose = hyperparams["verbose"]
     stain_normalization = hyperparams["stain_normalization"]
+    local = hyperparams["local"]
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -389,7 +393,10 @@ def run_experiment(
     print("=" * 60)
     
     if stain_normalization:
-        print(f"[Preprocessing] Using {stain_normalization.upper()} stain normalization")
+        if local:
+            print(f"[Preprocessing] Using {stain_normalization.upper()} stain normalization (on-the-fly, CPU)")
+        else:
+            print(f"[Preprocessing] Expected preprocessed data with {stain_normalization.upper()} normalization")
 
     train_loader, val_loader, dataset_info = prepare_dataloaders(
         data_dir=data_dir,
@@ -401,6 +408,7 @@ def run_experiment(
         seed=seed,
         caccola_prob=caccola_prob,
         stain_normalization=stain_normalization,
+        local=local,
     )
 
     # =========================================================================

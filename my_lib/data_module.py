@@ -477,6 +477,7 @@ class FilteredImageDataset(Dataset):
         exclude_caccolas: bool = False,
         caccola_overlay: "CaccolaOverlay" = None,
         blob_filenames: set = None,
+        skip_crop_borders: bool = False,
     ):
         """
         Args:
@@ -488,11 +489,13 @@ class FilteredImageDataset(Dataset):
             exclude_caccolas: Whether to exclude caccola/blob images from the dataset
             caccola_overlay: CaccolaOverlay instance for augmentation (applied before transform)
             blob_filenames: Set of filenames to skip caccola augmentation
+            skip_crop_borders: If True, skips border cropping (for preprocessed data)
         """
         self.data_dir = data_dir
         self.transform = transform
         self.caccola_overlay = caccola_overlay
         self.blob_filenames = blob_filenames or set()
+        self.skip_crop_borders = skip_crop_borders
 
         # Load labels
         labels_df = pd.read_csv(labels_csv)
@@ -561,8 +564,9 @@ class FilteredImageDataset(Dataset):
         # Load image with OpenCV (BGR)
         image = cv2.imread(img_path)
 
-        # Remove black borders
-        image = self._crop_black_borders(image, tol=10)
+        # Remove black borders (skip if data is preprocessed)
+        if not self.skip_crop_borders:
+            image = self._crop_black_borders(image, tol=10)
 
         # Convert to RGB
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -797,18 +801,18 @@ def get_train_transforms(
     mean: list = None,
     std: list = None,
     stain_normalization: str = None,
+    local: bool = False,
 ):
     """
     Create Albumentations transform pipeline for training data.
     
-    Uses Resize to enforce consistent output dimensions:
-    - Resizes all images to img_size x img_size
-    - This ensures all batches have matching tensor dimensions
+    OPTIMIZED: Reduced augmentations from 17+ to 6 essential transforms.
+    Removed expensive operations: ElasticTransform, CLAHE, ISO noise, etc.
     
     Transform pipeline:
     1. Resize: Scale to img_size x img_size (enforces consistency)
-    2. [Optional] Stain normalization (Macenko or Reinhard)
-    3. Data augmentations (flips, rotations, color, noise, etc.)
+    2. [Optional] Stain normalization (only if local=True)
+    3. Essential augmentations (flips, rotation, color, noise)
     4. Normalize: Standardize using ImageNet or custom mean/std
     5. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
     
@@ -817,6 +821,7 @@ def get_train_transforms(
         mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
         std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
         stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
+        local: If True, applies stain normalization on-the-fly. If False, expects preprocessed data.
     
     Returns:
         A.Compose object with the transform pipeline
@@ -831,55 +836,26 @@ def get_train_transforms(
         A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
     ]
     
-    # Add stain normalization if specified (before augmentations)
-    if stain_normalization in ['macenko', 'reinhard']:
+    # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
+    if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
     
     transforms_list.extend([
+            # ========== OPTIMIZED AUGMENTATION SET ==========
+            # Keep only essential augmentations for 2-3x speedup
             
-            # ========== GEOMETRIC TRANSFORMATIONS ==========
-            # Random flips (tissue orientation invariance)
+            # Geometric invariance
             A.HorizontalFlip(p=0.5),
             A.VerticalFlip(p=0.5),
-            # Rotations (up to 45 degrees)
-            A.Rotate(limit=45, p=0.5),
-            # Random scaling/zoom
-            A.RandomScale(scale_limit=0.15, p=0.4),
-            # Elastic deformations
-            A.ElasticTransform(alpha=30, sigma=5, p=0.2),
+            A.Rotate(limit=30, p=0.3),
             
-            # ========== COLOR/INTENSITY TRANSFORMATIONS ==========
-            # Random brightness and contrast
-            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.5),
-            # Random gamma
-            A.RandomGamma(gamma_limit=(80, 120), p=0.3),
-            # CLAHE
-            A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.3),
+            # Color/intensity
+            A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.3),
             
-            # ========== NOISE AUGMENTATIONS ==========
-            # Gaussian noise
-            A.GaussNoise(p=0.3),
-            # ISO noise
-            A.ISONoise(p=0.1),
-            # Multiplicative noise
-            A.MultiplicativeNoise(multiplier=[0.9, 1.1], p=0.2),
-            
-            # ========== COLOR SPACE TRANSFORMATIONS ==========
-            # Random hue-saturation
-            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.2),
-            # RGB shift
-            A.RGBShift(r_shift_limit=20, g_shift_limit=20, b_shift_limit=20, p=0.15),
-            
-            # ========== TISSUE-SPECIFIC AUGMENTATIONS ==========
-            # Coarse dropout (simulate tissue holes)
-            A.CoarseDropout(p=0.2),
-            # Channel dropout
-            A.ChannelDropout(channel_drop_range=(1, 1), p=0.1),
+            # Noise (keep only Gaussian)
+            A.GaussNoise(p=0.2),
             
             # ========================================
-            # CRITICAL: Final Resize to guarantee 384x384 output
-            # (RandomScale and Rotate change dimensions, so enforce it here)
-            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
@@ -889,7 +865,7 @@ def get_train_transforms(
 
 
 def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
-                      stain_normalization: str = None):
+                      stain_normalization: str = None, local: bool = False):
     """
     Create Albumentations transform pipeline for validation/test data.
     
@@ -923,8 +899,8 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
         A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
     ]
     
-    # Add stain normalization if specified
-    if stain_normalization in ['macenko', 'reinhard']:
+    # Add stain normalization ONLY if local=True
+    if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
     
     transforms_list.extend([
@@ -1036,6 +1012,7 @@ def prepare_dataloaders(
     caccola_path: str = "caccola.png",
     caccola_prob: float = 0.5,
     stain_normalization: str = None,
+    local: bool = False,
 ):
     """
     Complete data pipeline orchestrator that prepares train and validation dataloaders.
@@ -1070,6 +1047,7 @@ def prepare_dataloaders(
         caccola_path: Path to caccola.png overlay image (default: "caccola.png")
         caccola_prob: Probability of applying caccola per sample (default: 0.5)
         stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
+        local: If False, expects preprocessed data (faster). If True, does preprocessing on-the-fly (slower but saves disk space)
     
     Returns:
         Tuple of (train_loader, val_loader, dataset_info) where:
@@ -1170,21 +1148,26 @@ def prepare_dataloaders(
     train_idx, val_idx = next(sss.split(indices, targets))
 
     # Get transforms
+    # When local=False, stain_normalization will be skipped in transforms (expects preprocessed data)
+    # When local=True, stain_normalization runs on-the-fly (slower but no disk usage)
     train_transform = get_train_transforms(
         img_size=img_size, 
         mean=mean, 
         std=std,
-        stain_normalization=stain_normalization
+        stain_normalization=stain_normalization,
+        local=local
     )
     val_transform = get_val_transforms(
         img_size=img_size, 
         mean=mean, 
         std=std,
-        stain_normalization=stain_normalization
+        stain_normalization=stain_normalization,
+        local=local
     )
 
     # Create separate datasets with appropriate transforms
     # Training dataset gets caccola overlay (blobs are skipped)
+    # skip_crop_borders=True when local=False (preprocessed data)
     train_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
@@ -1194,6 +1177,7 @@ def prepare_dataloaders(
         exclude_caccolas=exclude_caccolas,
         caccola_overlay=caccola_overlay,
         blob_filenames=blob_filenames,
+        skip_crop_borders=(not local),
     )
     train_subset = torch.utils.data.Subset(train_dataset, train_idx)
 
@@ -1204,6 +1188,7 @@ def prepare_dataloaders(
         transform=val_transform,
         exclude_shreks=exclude_shreks,
         exclude_caccolas=exclude_caccolas,
+        skip_crop_borders=(not local),
     )
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
