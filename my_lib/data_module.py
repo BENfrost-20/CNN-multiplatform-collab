@@ -474,6 +474,7 @@ class FilteredImageDataset(Dataset):
         classification_json: str = None,
         transform=None,
         exclude_shreks: bool = True,
+        exclude_caccolas: bool = False,
         caccola_overlay: "CaccolaOverlay" = None,
         blob_filenames: set = None,
     ):
@@ -484,6 +485,7 @@ class FilteredImageDataset(Dataset):
             classification_json: Path to the JSON with shrek/blob/clean classification
             transform: Albumentations transform to apply
             exclude_shreks: Whether to exclude shrek images from the dataset
+            exclude_caccolas: Whether to exclude caccola/blob images from the dataset
             caccola_overlay: CaccolaOverlay instance for augmentation (applied before transform)
             blob_filenames: Set of filenames to skip caccola augmentation
         """
@@ -501,17 +503,21 @@ class FilteredImageDataset(Dataset):
         self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
         self.num_classes = len(unique_labels)
 
-        # Filter out shreks if requested
+        # Filter out shreks and/or caccolas if requested
         exclude_set = set()
-        if (
-            exclude_shreks
-            and classification_json
-            and os.path.exists(classification_json)
-        ):
+        if classification_json and os.path.exists(classification_json):
             with open(classification_json, "r") as f:
                 classification = json.load(f)
-            exclude_set = set(classification.get("shreks", []))
-            print(f"Excluding {len(exclude_set)} shrek images from dataset")
+            
+            if exclude_shreks:
+                shreks = set(classification.get("shreks", []))
+                exclude_set.update(shreks)
+                print(f"Excluding {len(shreks)} shrek images from dataset")
+            
+            if exclude_caccolas:
+                caccolas = set(classification.get("blobs", []))
+                exclude_set.update(caccolas)
+                print(f"Excluding {len(caccolas)} caccola/blob images from dataset")
 
         # Build filtered samples list
         self.samples = []
@@ -1132,6 +1138,10 @@ def prepare_dataloaders(
             classification = json.load(f)
         blob_filenames = set(classification.get("blobs", []))
 
+    # Determine if we should exclude caccola images from dataset
+    # If caccola_prob is 0, we don't use them for training at all
+    exclude_caccolas = (caccola_prob == 0.0)
+
     # Create caccola overlay for training augmentation
     caccola_overlay = None
     if caccola_prob > 0:
@@ -1141,7 +1151,7 @@ def prepare_dataloaders(
             p=caccola_prob,
         )
         if blob_filenames:
-            print(f"Skipping caccola for {len(blob_filenames)} blob images")
+            print(f"Skipping caccola overlay for {len(blob_filenames)} blob images")
 
     # Create full dataset (without transforms initially for splitting)
     full_dataset = FilteredImageDataset(
@@ -1150,6 +1160,7 @@ def prepare_dataloaders(
         classification_json=classification_json,
         transform=None,  # No transform yet
         exclude_shreks=exclude_shreks,
+        exclude_caccolas=exclude_caccolas,
     )
 
     # Stratified split
@@ -1180,6 +1191,7 @@ def prepare_dataloaders(
         classification_json=classification_json,
         transform=train_transform,
         exclude_shreks=exclude_shreks,
+        exclude_caccolas=exclude_caccolas,
         caccola_overlay=caccola_overlay,
         blob_filenames=blob_filenames,
     )
@@ -1191,6 +1203,7 @@ def prepare_dataloaders(
         classification_json=classification_json,
         transform=val_transform,
         exclude_shreks=exclude_shreks,
+        exclude_caccolas=exclude_caccolas,
     )
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
