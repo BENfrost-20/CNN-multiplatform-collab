@@ -304,6 +304,137 @@ def pad_to_divisible(image: np.ndarray, tile_size: int) -> np.ndarray:
     return padded
 
 
+def _create_before_after_viz(
+    original_bgr: np.ndarray, preprocessed_bgr: np.ndarray
+) -> np.ndarray:
+    """
+    Create side-by-side visualization of original and preprocessed images.
+
+    Args:
+        original_bgr: Original image in BGR format
+        preprocessed_bgr: Preprocessed image in BGR format (after cropping and background removal)
+
+    Returns:
+        Side-by-side comparison image in BGR format
+    """
+    # Resize both to same height for comparison (max 1000px)
+    max_height = 1000
+
+    h_orig, w_orig = original_bgr.shape[:2]
+    h_prep, w_prep = preprocessed_bgr.shape[:2]
+
+    # Scale to same height
+    target_height = min(max_height, max(h_orig, h_prep))
+
+    scale_orig = target_height / h_orig
+    scale_prep = target_height / h_prep
+
+    orig_resized = cv2.resize(
+        original_bgr,
+        (int(w_orig * scale_orig), target_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    prep_resized = cv2.resize(
+        preprocessed_bgr,
+        (int(w_prep * scale_prep), target_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    # Add labels
+    orig_labeled = orig_resized.copy()
+    prep_labeled = prep_resized.copy()
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(orig_labeled, "Original", (10, 30), font, 1, (0, 255, 0), 2)
+    cv2.putText(prep_labeled, "Preprocessed", (10, 30), font, 1, (0, 255, 0), 2)
+
+    # Concatenate horizontally with a small gap
+    gap = np.ones((target_height, 10, 3), dtype=np.uint8) * 255
+    result = np.hstack([orig_labeled, gap, prep_labeled])
+
+    return result
+
+
+def _create_tile_acceptance_map(
+    image_rgb: np.ndarray, acceptance_map: list, tile_size: int, stride: int
+) -> np.ndarray:
+    """
+    Create visualization showing which tiles were accepted/rejected.
+
+    Args:
+        image_rgb: Preprocessed image in RGB format
+        acceptance_map: 2D list where 1=accepted, 0=rejected
+        tile_size: Size of tiles
+        stride: Stride between tiles
+
+    Returns:
+        Visualization image in BGR format with colored overlays
+    """
+    # Convert RGB to BGR for OpenCV
+    viz = cv2.cvtColor(image_rgb.copy(), cv2.COLOR_RGB2BGR)
+
+    # Create overlay
+    overlay = viz.copy()
+
+    h, w = viz.shape[:2]
+
+    # Draw rectangles for each tile
+    for i, row in enumerate(acceptance_map):
+        for j, accepted in enumerate(row):
+            y = i * stride
+            x = j * stride
+
+            # Color: Green for accepted, Red for rejected
+            color = (0, 255, 0) if accepted else (0, 0, 255)
+
+            # Draw filled rectangle on overlay
+            cv2.rectangle(
+                overlay,
+                (x, y),
+                (min(x + tile_size, w), min(y + tile_size, h)),
+                color,
+                -1,  # Filled
+            )
+
+    # Blend overlay with original
+    viz = cv2.addWeighted(overlay, 0.4, viz, 0.6, 0)
+
+    # Draw grid lines
+    for i in range(len(acceptance_map)):
+        y = i * stride
+        cv2.line(viz, (0, y), (w, y), (128, 128, 128), 1)
+
+    for j in range(len(acceptance_map[0]) if acceptance_map else 0):
+        x = j * stride
+        cv2.line(viz, (x, 0), (x, h), (128, 128, 128), 1)
+
+    # Add legend
+    legend_height = 60
+    legend = np.ones((legend_height, w, 3), dtype=np.uint8) * 255
+
+    cv2.rectangle(legend, (10, 10), (30, 30), (0, 255, 0), -1)
+    cv2.putText(
+        legend, "Accepted (kept)", (40, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1
+    )
+
+    cv2.rectangle(legend, (250, 10), (270, 30), (0, 0, 255), -1)
+    cv2.putText(
+        legend,
+        "Rejected (pruned)",
+        (280, 27),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (0, 0, 0),
+        1,
+    )
+
+    # Combine visualization with legend
+    result = np.vstack([viz, legend])
+
+    return result
+
+
 def preprocess_images(
     input_dir: str,
     output_dir: str,
@@ -320,6 +451,8 @@ def preprocess_images(
     tissue_threshold: float = 0.025,
     mean: list = None,
     std: list = None,
+    save_visualizations: bool = False,
+    viz_dir: str = None,
 ):
     """
     Preprocess all images: crop, remove background, extract tiles, normalize, save as .pt files.
@@ -357,11 +490,22 @@ def preprocess_images(
         tissue_threshold: Minimum fraction of non-background pixels to keep tile (default 0.05 = 5%)
         mean: RGB means for normalization (default ImageNet)
         std: RGB stds for normalization (default ImageNet)
+        save_visualizations: Whether to save visualization images (default False)
+        viz_dir: Directory to save visualizations (default: output_dir/../preprocessing_viz)
 
     Returns:
         Dictionary with preprocessing statistics
     """
     os.makedirs(output_dir, exist_ok=True)
+
+    # Setup visualization directory
+    if save_visualizations:
+        if viz_dir is None:
+            viz_dir = os.path.join(os.path.dirname(output_dir), "preprocessing_viz")
+        os.makedirs(viz_dir, exist_ok=True)
+        os.makedirs(os.path.join(viz_dir, "before_after"), exist_ok=True)
+        os.makedirs(os.path.join(viz_dir, "tile_maps"), exist_ok=True)
+        print(f"Visualizations will be saved to: {viz_dir}")
 
     # Set defaults
     if stride is None:
@@ -530,6 +674,9 @@ def preprocess_images(
                 stats["failed"] += 1
                 continue
 
+            # Store original for visualization
+            original_image = image.copy() if save_visualizations else None
+
             # Crop black borders
             image = crop_black_borders(image, tol=10)
 
@@ -538,6 +685,9 @@ def preprocess_images(
                 image = remove_background(
                     image, blur_ksize=blur_ksize, remove_specs=remove_specs
                 )
+
+            # Store preprocessed image for visualization (before padding)
+            preprocessed_image = image.copy() if save_visualizations else None
 
             # Pad to be divisible by tile_size
             image = pad_to_divisible(image, tile_size)
@@ -548,7 +698,10 @@ def preprocess_images(
             # Extract tiles and filter out background-only tiles
             h, w = image.shape[:2]
             tiles = []
+            tile_acceptance_map = [] if save_visualizations else None
+
             for y in range(0, h - tile_size + 1, stride):
+                row_tiles = []
                 for x in range(0, w - tile_size + 1, stride):
                     tile = image[y : y + tile_size, x : x + tile_size]
 
@@ -564,8 +717,15 @@ def preprocess_images(
                     # Keep tile only if it has sufficient tissue
                     if tissue_fraction >= tissue_threshold:
                         tiles.append(tile)
+                        if save_visualizations:
+                            row_tiles.append(1)  # Accepted
                     else:
                         stats["pruned_tiles"] += 1
+                        if save_visualizations:
+                            row_tiles.append(0)  # Rejected
+
+                if save_visualizations:
+                    tile_acceptance_map.append(row_tiles)
 
             if len(tiles) == 0:
                 print(f"\nWarning: No tissue tiles found in {filename} (all pruned)")
@@ -584,6 +744,32 @@ def preprocess_images(
             # Save as .pt file
             torch.save(tiles_tensor, output_path)
             stats["processed"] += 1
+
+            # Generate visualizations
+            if save_visualizations:
+                try:
+                    # 1. Before/After comparison
+                    viz_before_after = _create_before_after_viz(
+                        original_image, preprocessed_image
+                    )
+                    before_after_path = os.path.join(
+                        viz_dir, "before_after", f"{base_name}.jpg"
+                    )
+                    cv2.imwrite(before_after_path, viz_before_after)
+
+                    # 2. Tile acceptance map
+                    viz_tile_map = _create_tile_acceptance_map(
+                        image, tile_acceptance_map, tile_size, stride
+                    )
+                    tile_map_path = os.path.join(
+                        viz_dir, "tile_maps", f"{base_name}.jpg"
+                    )
+                    cv2.imwrite(tile_map_path, viz_tile_map)
+
+                except Exception as viz_error:
+                    print(
+                        f"\nWarning: Failed to save visualizations for {filename}: {viz_error}"
+                    )
 
         except Exception as e:
             print(f"\nError processing {filename}: {e}")
