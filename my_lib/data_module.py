@@ -379,15 +379,18 @@ def preprocess_images(
     classification_json: str = None,
     exclude_list_json: str = None,
     tile_size: int = 224,
+    stride: int = None,
     exclude_shreks: bool = True,
     exclude_blobs: bool = False,
     remove_bg: bool = True,
     blur_ksize: int = 5,
     remove_specs: bool = True,
+    mean: list = None,
+    std: list = None,
 ):
     """
-    Preprocess all images: crop black borders, remove background, pad to be divisible by tile_size.
-    Run this once before training to clean all images.
+    Preprocess all images: crop, remove background, extract tiles, normalize, save as .pt files.
+    Run this once before training to prepare all tiles.
 
     This function:
     1. Loads the labels CSV to get list of images
@@ -398,26 +401,36 @@ def preprocess_images(
        - Removes background (HSV saturation-based tissue detection)
        - Removes random specs/noise (optional)
        - Pads to be divisible by tile_size
-       - Saves to output directory
+       - Converts to RGB
+       - Extracts tiles
+       - Normalizes tiles
+       - Saves as .pt file (torch tensor)
     5. Copies the labels CSV to output directory
 
     Args:
         input_dir: Directory containing raw images
-        output_dir: Directory where cleaned images will be saved
+        output_dir: Directory where preprocessed tiles will be saved
         labels_csv: Path to labels CSV file
         classification_json: Path to JSON with shrek/blob classification
         exclude_list_json: Path to JSON with manually excluded sample IDs (e.g., "exclude_samples.json")
-        tile_size: Tile size for padding (default 224)
+        tile_size: Tile size (default 224)
+        stride: Stride for tile extraction (default: tile_size, i.e., no overlap)
         exclude_shreks: Whether to exclude shrek images
         exclude_blobs: Whether to exclude blob images
         remove_bg: Whether to remove background (default True)
         blur_ksize: Kernel size for Gaussian blur in background removal (default 5, must be odd)
         remove_specs: Whether to remove small isolated specs/noise (default True)
+        mean: RGB means for normalization (default ImageNet)
+        std: RGB stds for normalization (default ImageNet)
 
     Returns:
         Dictionary with preprocessing statistics
     """
     os.makedirs(output_dir, exist_ok=True)
+
+    # Set defaults
+    if stride is None:
+        stride = tile_size
 
     # Load labels
     labels_df = pd.read_csv(labels_csv)
@@ -447,6 +460,82 @@ def preprocess_images(
 
     print(f"Total samples to exclude: {len(exclude_set)}")
 
+    # Compute mean and std if not provided
+    if mean is None or std is None:
+        print("\n=== Computing dataset mean and std ===")
+        print("This requires processing all images once...")
+
+        # Collect statistics using Welford's online algorithm for numerical stability
+        # This avoids loading all data into memory at once
+        count = 0
+        mean_accum = np.zeros(3, dtype=np.float64)
+        m2_accum = np.zeros(3, dtype=np.float64)
+
+        for _, row in tqdm(
+            labels_df.iterrows(), total=len(labels_df), desc="Computing statistics"
+        ):
+            filename = row["sample_index"]
+            if filename in exclude_set:
+                continue
+
+            input_path = os.path.join(input_dir, filename)
+            if not os.path.exists(input_path):
+                continue
+
+            try:
+                # Load and preprocess image
+                image = cv2.imread(input_path)
+                if image is None:
+                    continue
+
+                image = crop_black_borders(image, tol=10)
+                if remove_bg:
+                    image = remove_background(
+                        image, blur_ksize=blur_ksize, remove_specs=remove_specs
+                    )
+                image = pad_to_divisible(image, tile_size)
+                image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+                # Extract tiles
+                h, w = image.shape[:2]
+                for y in range(0, h - tile_size + 1, stride):
+                    for x in range(0, w - tile_size + 1, stride):
+                        tile = image[y : y + tile_size, x : x + tile_size]
+                        # Normalize to [0, 1]
+                        tile_norm = tile.astype(np.float64) / 255.0
+
+                        # Welford's online algorithm for mean and variance
+                        # Process each pixel
+                        pixels = tile_norm.reshape(-1, 3)  # (H*W, 3)
+                        for pixel in pixels:
+                            count += 1
+                            delta = pixel - mean_accum
+                            mean_accum += delta / count
+                            delta2 = pixel - mean_accum
+                            m2_accum += delta * delta2
+
+            except Exception:
+                continue
+
+        if count > 0:
+            # Compute final mean and std
+            mean = mean_accum.astype(np.float32)
+            variance = m2_accum / count
+            std = np.sqrt(variance).astype(np.float32)
+
+            print(f"Computed from {count} pixels across all training images")
+            print(f"Mean: {mean}")
+            print(f"Std:  {std}")
+        else:
+            # Fallback to ImageNet if computation fails
+            print("Warning: Could not compute statistics, using ImageNet defaults")
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    else:
+        mean = np.array(mean, dtype=np.float32)
+        std = np.array(std, dtype=np.float32)
+        print(f"Using provided normalization - Mean: {mean}, Std: {std}")
+
     # Process images
     stats = {
         "total_files": 0,
@@ -457,9 +546,10 @@ def preprocess_images(
 
     print(f"\nPreprocessing images from {input_dir}...")
     print(f"Output directory: {output_dir}")
-    print(f"Tile size: {tile_size}x{tile_size}")
+    print(f"Tile size: {tile_size}x{tile_size}, Stride: {stride}")
     print(f"Background removal: {'enabled' if remove_bg else 'disabled'}")
     print(f"Spec removal: {'enabled' if remove_specs else 'disabled'}")
+    print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
 
     for _, row in tqdm(labels_df.iterrows(), total=len(labels_df), desc="Processing"):
         filename = row["sample_index"]
@@ -470,7 +560,9 @@ def preprocess_images(
             continue
 
         input_path = os.path.join(input_dir, filename)
-        output_path = os.path.join(output_dir, filename)
+        # Change extension to .pt for torch tensor
+        base_name = os.path.splitext(filename)[0]
+        output_path = os.path.join(output_dir, f"{base_name}.pt")
 
         if not os.path.exists(input_path):
             stats["failed"] += 1
@@ -495,8 +587,33 @@ def preprocess_images(
             # Pad to be divisible by tile_size
             image = pad_to_divisible(image, tile_size)
 
-            # Save preprocessed image
-            cv2.imwrite(output_path, image)
+            # Convert BGR to RGB
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+            # Extract tiles
+            h, w = image.shape[:2]
+            tiles = []
+            for y in range(0, h - tile_size + 1, stride):
+                for x in range(0, w - tile_size + 1, stride):
+                    tile = image[y : y + tile_size, x : x + tile_size]
+                    tiles.append(tile)
+
+            if len(tiles) == 0:
+                print(f"\nWarning: No tiles extracted from {filename}")
+                stats["failed"] += 1
+                continue
+
+            tiles = np.stack(tiles, axis=0)  # (N_tiles, tile_size, tile_size, 3)
+
+            # Normalize tiles
+            tiles = tiles.astype(np.float32) / 255.0
+            tiles = (tiles - mean) / std
+
+            # Convert to tensor: (N, H, W, C) -> (N, C, H, W)
+            tiles_tensor = torch.from_numpy(tiles).permute(0, 3, 1, 2)
+
+            # Save as .pt file
+            torch.save(tiles_tensor, output_path)
             stats["processed"] += 1
 
         except Exception as e:
@@ -506,7 +623,12 @@ def preprocess_images(
     # Copy labels CSV to output directory (only for processed images)
     if stats["processed"] > 0:
         # Filter labels to only include processed images
-        processed_files = set(os.listdir(output_dir))
+        processed_files = {
+            os.path.splitext(f)[0]
+            + os.path.splitext(labels_df.iloc[0]["sample_index"])[1]
+            for f in os.listdir(output_dir)
+            if f.endswith(".pt")
+        }
         filtered_df = labels_df[labels_df["sample_index"].isin(processed_files)]
         output_labels_path = os.path.join(
             os.path.dirname(output_dir), "train_labels_clean.csv"
@@ -519,6 +641,7 @@ def preprocess_images(
     print(f"Processed: {stats['processed']}")
     print(f"Excluded: {stats['excluded']}")
     print(f"Failed: {stats['failed']}")
+    print(f"\nNormalization used - Mean: {mean.tolist()}, Std: {std.tolist()}")
 
     return stats
 
@@ -530,11 +653,12 @@ def preprocess_images(
 
 class TiledImageDataset(Dataset):
     """
-    Simple dataset that loads pre-cleaned images and tiles them.
+    Simple dataset that loads pre-computed tiles from .pt files.
 
-    Assumes images have already been:
-    - Cropped (black borders removed)
-    - Padded (dimensions divisible by tile_size)
+    Assumes tiles have already been:
+    - Extracted from preprocessed images
+    - Normalized
+    - Saved as .pt tensor files
 
     Each sample returns (tiles, label) where tiles is (N_tiles, 3, tile_size, tile_size).
     """
@@ -543,28 +667,13 @@ class TiledImageDataset(Dataset):
         self,
         data_dir: str,
         labels_csv: str,
-        tile_size: int = 224,
-        half_step: bool = False,
-        mean: list = None,
-        std: list = None,
     ):
         """
         Args:
-            data_dir: Path to directory with pre-cleaned images
+            data_dir: Path to directory with preprocessed .pt files
             labels_csv: Path to labels CSV file
-            tile_size: Size of each tile (default 224)
-            half_step: If True, use 50% overlap (stride=tile_size//2)
-            mean: RGB means for normalization (default ImageNet)
-            std: RGB stds for normalization (default ImageNet)
         """
         self.data_dir = data_dir
-        self.tile_size = tile_size
-        self.stride = tile_size // 2 if half_step else tile_size
-        self.half_step = half_step
-
-        # Normalization (ImageNet defaults)
-        self.mean = np.array(mean or [0.485, 0.456, 0.406], dtype=np.float32)
-        self.std = np.array(std or [0.229, 0.224, 0.225], dtype=np.float32)
 
         # Load labels
         labels_df = pd.read_csv(labels_csv)
@@ -579,57 +688,25 @@ class TiledImageDataset(Dataset):
         self.samples = []
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
-            img_path = os.path.join(data_dir, filename)
-            if os.path.exists(img_path):
+            # Convert to .pt filename
+            base_name = os.path.splitext(filename)[0]
+            pt_path = os.path.join(data_dir, f"{base_name}.pt")
+            if os.path.exists(pt_path):
                 label_idx = self.label_to_idx[row["label"]]
-                self.samples.append((img_path, label_idx))
+                self.samples.append((pt_path, label_idx))
 
-        print(
-            f"TiledDataset created with {len(self.samples)} samples "
-            f"(tile_size={tile_size}, stride={self.stride})"
-        )
+        print(f"TiledDataset created with {len(self.samples)} samples")
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        img_path, label = self.samples[idx]
+        pt_path, label = self.samples[idx]
 
-        # Load pre-cleaned image (already cropped and padded)
-        image = cv2.imread(img_path)
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-        # Extract tiles
-        tiles = self._extract_tiles(image)
-
-        # Normalize and convert to tensor
-        tiles = self._normalize_tiles(tiles)
+        # Load pre-computed tiles (already normalized)
+        tiles = torch.load(pt_path)
 
         return tiles, label
-
-    def _extract_tiles(self, image: np.ndarray) -> np.ndarray:
-        """Extract tiles from image. Returns (N_tiles, H, W, C)."""
-        h, w = image.shape[:2]
-        tiles = []
-
-        for y in range(0, h - self.tile_size + 1, self.stride):
-            for x in range(0, w - self.tile_size + 1, self.stride):
-                tile = image[y : y + self.tile_size, x : x + self.tile_size]
-                tiles.append(tile)
-
-        return np.stack(tiles, axis=0)  # (N_tiles, tile_size, tile_size, 3)
-
-    def _normalize_tiles(self, tiles: np.ndarray) -> torch.Tensor:
-        """Normalize tiles and convert to tensor. Input: (N, H, W, C), Output: (N, C, H, W)."""
-        # Convert to float and scale to [0, 1]
-        tiles = tiles.astype(np.float32) / 255.0
-
-        # Normalize
-        tiles = (tiles - self.mean) / self.std
-
-        # Convert to tensor: (N, H, W, C) -> (N, C, H, W)
-        tiles = torch.from_numpy(tiles).permute(0, 3, 1, 2)
-        return tiles
 
     @property
     def targets(self):
@@ -638,19 +715,15 @@ class TiledImageDataset(Dataset):
 
     def get_tile_info(self, idx: int) -> dict:
         """Get tiling information for a specific sample."""
-        img_path, _ = self.samples[idx]
-        image = cv2.imread(img_path)
-        h, w = image.shape[:2]
-
-        n_tiles_h = (h - self.tile_size) // self.stride + 1
-        n_tiles_w = (w - self.tile_size) // self.stride + 1
+        pt_path, _ = self.samples[idx]
+        tiles = torch.load(pt_path)
+        n_tiles = tiles.shape[0]
+        tile_size = tiles.shape[2]  # Assuming square tiles
 
         return {
-            "image_size": (h, w),
-            "n_tiles": n_tiles_h * n_tiles_w,
-            "grid_shape": (n_tiles_h, n_tiles_w),
-            "stride": self.stride,
-            "half_step": self.half_step,
+            "n_tiles": n_tiles,
+            "tile_size": tile_size,
+            "tile_shape": (tiles.shape[1], tiles.shape[2], tiles.shape[3]),  # (C, H, W)
         }
 
 
@@ -847,31 +920,23 @@ class CaccolaOverlay:
 def prepare_tiled_dataloaders(
     data_dir: str = "data",
     labels_csv: str = None,
-    tile_size: int = 224,
-    half_step: bool = False,
     batch_size: int = 1,
     val_split: float = 0.2,
-    mean: list = None,
-    std: list = None,
     seed: int = 42,
 ):
     """
     Create dataloaders for tiled MIL processing.
 
-    NOTE: Assumes images in data_dir have been pre-cleaned using preprocess_images().
+    NOTE: Assumes tiles in data_dir have been pre-computed using preprocess_images().
 
     Each sample returns (tiles, label) where tiles is (N_tiles, 3, tile_size, tile_size).
     Since N_tiles varies per image, batch_size=1 is recommended.
 
     Args:
-        data_dir: Directory containing pre-cleaned images
+        data_dir: Directory containing preprocessed .pt files
         labels_csv: Path to labels CSV (default: data_dir/../train_labels_clean.csv)
-        tile_size: Size of each tile (default 224)
-        half_step: If True, use 50% overlap (stride=tile_size//2)
         batch_size: Batch size (default 1 since tile count varies)
         val_split: Fraction of data to use for validation
-        mean: RGB means for normalization (default ImageNet)
-        std: RGB stds for normalization (default ImageNet)
         seed: Random seed for reproducibility
 
     Returns:
@@ -885,10 +950,6 @@ def prepare_tiled_dataloaders(
     full_dataset = TiledImageDataset(
         data_dir=data_dir,
         labels_csv=labels_csv,
-        tile_size=tile_size,
-        half_step=half_step,
-        mean=mean,
-        std=std,
     )
 
     # Stratified split
@@ -929,13 +990,9 @@ def prepare_tiled_dataloaders(
         "idx_to_label": full_dataset.idx_to_label,
         "train_size": len(train_idx),
         "val_size": len(val_idx),
-        "tile_size": tile_size,
-        "half_step": half_step,
-        "stride": full_dataset.stride,
     }
 
     print("\n=== Tiled DataLoaders Ready ===")
     print(f"Train: {len(train_idx)} samples, Val: {len(val_idx)} samples")
-    print(f"Tile size: {tile_size}x{tile_size}, Stride: {full_dataset.stride}")
 
     return train_loader, val_loader, dataset_info
