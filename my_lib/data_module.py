@@ -291,7 +291,7 @@ def pad_to_divisible(image: np.ndarray, tile_size: int) -> np.ndarray:
     if pad_h == 0 and pad_w == 0:
         return image
 
-    # Pad with black (0, 0, 0)
+    # Pad with white (255, 255, 255) to match background color after background removal
     padded = cv2.copyMakeBorder(
         image,
         top=0,
@@ -299,7 +299,7 @@ def pad_to_divisible(image: np.ndarray, tile_size: int) -> np.ndarray:
         left=0,
         right=pad_w,
         borderType=cv2.BORDER_CONSTANT,
-        value=(0, 0, 0),
+        value=(255, 255, 255),
     )
     return padded
 
@@ -435,6 +435,45 @@ def _create_tile_acceptance_map(
     return result
 
 
+def _create_grid_panel(images: list, grid_size: int = 5, cell_size: int = 300) -> np.ndarray:
+    """
+    Create a grid panel of preprocessed images with labels.
+
+    Args:
+        images: List of tuples (image_bgr, filename)
+        grid_size: Number of images per row/column (default 5 for 5x5 grid)
+        cell_size: Size of each cell in pixels (default 300)
+
+    Returns:
+        Grid panel image in BGR format
+    """
+    canvas = np.ones((grid_size * cell_size, grid_size * cell_size, 3), dtype=np.uint8) * 255
+    
+    for i, (img_bgr, filename) in enumerate(images[:grid_size * grid_size]):
+        # Resize image to fit cell
+        img_resized = cv2.resize(img_bgr, (cell_size, cell_size), interpolation=cv2.INTER_AREA)
+        
+        # Extract ID from filename
+        text_id = os.path.splitext(filename)[0]
+        
+        # Draw text on image
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.6 if len(text_id) > 15 else 0.8
+        thick = 2
+        pos = (10, 30)
+        
+        # Black outline
+        cv2.putText(img_resized, text_id, pos, font, scale, (0, 0, 0), thick + 2)
+        # White text
+        cv2.putText(img_resized, text_id, pos, font, scale, (255, 255, 255), thick)
+        
+        # Place in grid
+        r, c = i // grid_size, i % grid_size
+        canvas[r * cell_size:(r + 1) * cell_size, c * cell_size:(c + 1) * cell_size] = img_resized
+    
+    return canvas
+
+
 def preprocess_images(
     input_dir: str,
     output_dir: str,
@@ -505,7 +544,11 @@ def preprocess_images(
         os.makedirs(viz_dir, exist_ok=True)
         os.makedirs(os.path.join(viz_dir, "before_after"), exist_ok=True)
         os.makedirs(os.path.join(viz_dir, "tile_maps"), exist_ok=True)
+        os.makedirs(os.path.join(viz_dir, "grid_panels"), exist_ok=True)
         print(f"Visualizations will be saved to: {viz_dir}")
+        
+        # Collect preprocessed images for grid panels
+        preprocessed_images_collection = []
 
     # Set defaults
     if stride is None:
@@ -536,8 +579,14 @@ def preprocess_images(
         print(
             f"Excluding {len(manual_exclude)} manually flagged samples from {exclude_list_json}"
         )
+        if len(manual_exclude) > 0:
+            print(f"Manual exclusion examples: {list(manual_exclude)[:5]}")
+    elif exclude_list_json:
+        print(f"Warning: exclude_list_json specified but file not found: {exclude_list_json}")
 
     print(f"Total samples to exclude: {len(exclude_set)}")
+    if len(exclude_set) > 0:
+        print(f"Exclusion set examples: {list(exclude_set)[:5]}")
 
     # Compute mean and std if not provided
     if mean is None or std is None:
@@ -689,6 +738,9 @@ def preprocess_images(
             # Store preprocessed image for visualization (before padding)
             preprocessed_image = image.copy() if save_visualizations else None
 
+            # Store original dimensions before padding
+            orig_h, orig_w = image.shape[:2]
+
             # Pad to be divisible by tile_size
             image = pad_to_divisible(image, tile_size)
 
@@ -705,11 +757,31 @@ def preprocess_images(
                 for x in range(0, w - tile_size + 1, stride):
                     tile = image[y : y + tile_size, x : x + tile_size]
 
+                    # Calculate overlap with original (non-padded) region
+                    # Only count pixels that fall within the original image bounds
+                    y_end = min(y + tile_size, orig_h)
+                    x_end = min(x + tile_size, orig_w)
+                    
+                    # If tile extends beyond original image, only check the valid region
+                    valid_h = max(0, y_end - y)
+                    valid_w = max(0, x_end - x)
+                    
+                    if valid_h == 0 or valid_w == 0:
+                        # Tile is completely in padded region, skip it
+                        stats["total_tiles"] += 1
+                        stats["pruned_tiles"] += 1
+                        if save_visualizations:
+                            row_tiles.append(0)  # Rejected
+                        continue
+                    
+                    # Only check tissue content in the valid (non-padded) region
+                    valid_tile = tile[:valid_h, :valid_w]
+                    
                     # Check tissue content (white background is 255, 255, 255)
-                    # Compute fraction of non-white pixels
-                    white_mask = np.all(tile >= 250, axis=-1)  # Pixels close to white
+                    # Compute fraction of non-white pixels in the valid region
+                    white_mask = np.all(valid_tile >= 250, axis=-1)
                     tissue_fraction = 1.0 - (
-                        np.sum(white_mask) / (tile_size * tile_size)
+                        np.sum(white_mask) / (valid_h * valid_w)
                     )
 
                     stats["total_tiles"] += 1
@@ -766,6 +838,9 @@ def preprocess_images(
                     )
                     cv2.imwrite(tile_map_path, viz_tile_map)
 
+                    # 3. Add to grid panel collection (store filename and preprocessed image)
+                    preprocessed_images_collection.append((base_name, preprocessed_image))
+
                 except Exception as viz_error:
                     print(
                         f"\nWarning: Failed to save visualizations for {filename}: {viz_error}"
@@ -803,6 +878,30 @@ def preprocess_images(
     )
     print(f"Tissue tiles kept: {stats['total_tiles'] - stats['pruned_tiles']}")
     print(f"\nNormalization used - Mean: {mean.tolist()}, Std: {std.tolist()}")
+
+    # Generate 5x5 grid panels if visualizations are enabled
+    if save_visualizations and len(preprocessed_images_collection) > 0:
+        print("\n=== Generating 5x5 Grid Panels ===")
+        grid_size = 25  # 5x5 grid
+        num_grids = (len(preprocessed_images_collection) + grid_size - 1) // grid_size
+        
+        for grid_idx in range(num_grids):
+            start_idx = grid_idx * grid_size
+            end_idx = min(start_idx + grid_size, len(preprocessed_images_collection))
+            batch = preprocessed_images_collection[start_idx:end_idx]
+            
+            # Extract images and names in correct order (img, name) for _create_grid_panel
+            batch_images = [(img, name) for name, img in batch]
+            
+            # Create grid panel
+            grid_panel = _create_grid_panel(batch_images, grid_size=5, cell_size=300)
+            
+            # Save grid panel
+            grid_path = os.path.join(viz_dir, "grid_panels", f"grid_{grid_idx:03d}.jpg")
+            cv2.imwrite(grid_path, grid_panel)
+        
+        print(f"Created {num_grids} grid panel(s) with {len(preprocessed_images_collection)} images")
+        print(f"Grid panels saved to: {os.path.join(viz_dir, 'grid_panels')}")
 
     return stats
 
