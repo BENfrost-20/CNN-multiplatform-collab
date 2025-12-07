@@ -1103,6 +1103,37 @@ def prepare_dataloaders(
     )
     # --- NORMALIZATION LOGIC END ---
 
+    # --- AUTO-PREPROCESSING FOR local=False ---
+    # If local=False and stain_normalization is specified, preprocess data once
+    if not local and stain_normalization is not None:
+        preprocessed_dir = f"{data_dir}_preprocessed"
+        preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
+        
+        # Check if preprocessing already exists
+        if not os.path.exists(preprocessed_train_path):
+            print("\n" + "=" * 60)
+            print("AUTO-PREPROCESSING ENABLED (local=False)")
+            print("=" * 60)
+            print(f"Preprocessing data with {stain_normalization} normalization...")
+            print("This will happen ONCE and save to disk for future speedup.\n")
+            
+            from my_lib.preprocessing import run_full_preprocessing
+            run_full_preprocessing(
+                data_dir=data_dir,
+                output_base_dir=preprocessed_dir,
+                stain_normalization=stain_normalization,
+                crop_borders=True,
+                classification_json=classification_json,
+            )
+            print("✓ Preprocessing complete! Future runs will be much faster.\n")
+        else:
+            print(f"[DataModule] Using preprocessed data from: {preprocessed_dir}")
+        
+        # Update paths to use preprocessed data
+        data_dir = preprocessed_dir
+        stain_normalization = None  # Already normalized
+    # --- AUTO-PREPROCESSING END ---
+
     # torch.manual_seed(seed)
     # np.random.seed(seed)
 
