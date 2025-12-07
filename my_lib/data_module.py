@@ -1110,9 +1110,16 @@ def prepare_dataloaders(
     if not local and stain_normalization is not None:
         preprocessed_dir = f"{data_dir}_preprocessed"
         preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
+        preprocessed_labels_path = os.path.join(preprocessed_dir, "train_labels.csv")
         
-        # Check if preprocessing already exists
-        if not os.path.exists(preprocessed_train_path):
+        # Check if preprocessing already exists (both train_data and labels must exist)
+        preprocessing_exists = (
+            os.path.exists(preprocessed_train_path) and 
+            os.path.exists(preprocessed_labels_path) and
+            len(os.listdir(preprocessed_train_path)) > 0  # Ensure it's not empty
+        )
+        
+        if not preprocessing_exists:
             print("\n" + "=" * 60)
             print("AUTO-PREPROCESSING ENABLED (local=False)")
             print("=" * 60)
@@ -1129,7 +1136,8 @@ def prepare_dataloaders(
             )
             print("✓ Preprocessing complete! Future runs will be much faster.\n")
         else:
-            print(f"[DataModule] Using preprocessed data from: {preprocessed_dir}")
+            print(f"[DataModule] ✓ Using existing preprocessed data from: {preprocessed_dir}")
+            print(f"[DataModule]   (Found {len(os.listdir(preprocessed_train_path))} images)")
         
         # Update paths to use preprocessed data
         data_dir = preprocessed_dir

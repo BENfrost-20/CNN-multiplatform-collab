@@ -183,6 +183,7 @@ def run_full_preprocessing(
     Pipeline:
     1. Crop black borders from all images -> data_preprocessed/cropped/
     2. Apply stain normalization -> data_preprocessed/normalized/
+    3. Create train_data/ directory pointing to final processed images
     
     Args:
         data_dir: Original data directory (default: "data")
@@ -191,6 +192,8 @@ def run_full_preprocessing(
         crop_borders: Whether to crop black borders first
         classification_json: Optional JSON for filtering
     """
+    import shutil
+    
     train_data_path = os.path.join(data_dir, "train_data")
     
     # Step 1: Crop borders
@@ -209,20 +212,33 @@ def run_full_preprocessing(
     else:
         final_dir = source_dir
     
+    # Step 3: Create train_data symlink/copy to final directory
+    train_data_link = os.path.join(output_base_dir, "train_data")
+    if os.path.exists(train_data_link):
+        if os.path.islink(train_data_link):
+            os.unlink(train_data_link)
+        elif os.path.isdir(train_data_link):
+            shutil.rmtree(train_data_link)
+    
+    # Create symlink (or copy if symlink fails)
+    try:
+        os.symlink(os.path.abspath(final_dir), train_data_link, target_is_directory=True)
+        print(f"\n✓ Created symlink: {train_data_link} -> {final_dir}")
+    except (OSError, NotImplementedError):
+        # Symlink not supported, copy instead
+        shutil.copytree(final_dir, train_data_link)
+        print(f"\n✓ Copied preprocessed images to: {train_data_link}")
+    
     # Copy labels CSV to output directory
     labels_src = os.path.join(data_dir, "train_labels.csv")
     labels_dst = os.path.join(output_base_dir, "train_labels.csv")
     if os.path.exists(labels_src):
-        import shutil
         shutil.copy2(labels_src, labels_dst)
-        print(f"\n✓ Copied train_labels.csv to {output_base_dir}")
+        print(f"✓ Copied train_labels.csv to {output_base_dir}")
     
     print(f"\n{'='*60}")
     print(f"PREPROCESSING COMPLETE")
     print(f"{'='*60}")
-    print(f"Final preprocessed data: {final_dir}")
-    print(f"\nTo use this in training, set:")
-    print(f"  data_dir = '{output_base_dir}'")
-    print(f"  stain_normalization = None")
-    print(f"And update prepare_dataloaders to skip border cropping")
+    print(f"Final preprocessed data: {train_data_link}")
+    print(f"\nDataloader will automatically use: {output_base_dir}")
     print(f"{'='*60}\n")
