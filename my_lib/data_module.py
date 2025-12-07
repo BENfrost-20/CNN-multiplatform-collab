@@ -94,10 +94,12 @@ class MacenkoNormalizer:
         # Compute eigenvectors (stain directions) using SVD
         try:
             U, s, Vt = np.linalg.svd(OD_tissue.T, full_matrices=False)
-            V = Vt.T
+            # U contains the stain directions (3 x num_components)
+            # We need the first 2 stain directions
+            stain_directions = U[:, :2]  # Shape: (3, 2)
             
             # Project onto first 2 principal components
-            proj = np.dot(OD_tissue, V[:, :2])
+            proj = np.dot(OD_tissue, stain_directions)  # (n_pixels, 3) @ (3, 2) = (n_pixels, 2)
             
             # Find robust extremes (angle-based)
             angles = np.arctan2(proj[:, 1], proj[:, 0])
