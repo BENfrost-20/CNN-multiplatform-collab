@@ -10,6 +10,7 @@ dependencies = [
     "ipykernel>=6.29.5",
     "kaggle>=1.7.4.5",
     "matplotlib>=3.7.5",
+    "monai>=1.4.0",
     "numpy>=1.24.4",
     "opencv-python>=4.11.0.86",
     "pandas>=2.0.3",

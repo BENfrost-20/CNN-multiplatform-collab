@@ -13,7 +13,7 @@ except (ImportError, AttributeError):
     SummaryWriter = None
 
 from my_lib.data_module import prepare_dataloaders
-from my_lib.model import ResNet18
+from my_lib.model import ResNet18, EfficientNetBN
 from my_lib.utils import log_metrics_to_tensorboard
 
 
@@ -339,10 +339,14 @@ def run_experiment(
 
     # Set defaults for model_params_dict
     default_model_params = {
+        "model_name": "resnet18",  # Options: "resnet18", "efficientnet"
         "num_classes": 4,
         "pretrained": True,
         "freeze_backbone": False,
         "dropout": 0.0,
+        # EfficientNet-specific defaults
+        "model_variant": "efficientnet-b0",  # For EfficientNet: b0-b7
+        "spatial_dims": 2,  # For EfficientNet: 2D images
     }
     if model_params_dict is None:
         model_params_dict = {}
@@ -424,13 +428,25 @@ def run_experiment(
         **model_params,
     }
 
-    model = ResNet18(model_config)
+    # Select model based on model_name parameter
+    model_name = model_params.get("model_name", "resnet18").lower()
+    
+    if model_name == "resnet18":
+        model = ResNet18(model_config)
+        model_display_name = "ResNet18"
+    elif model_name == "efficientnet":
+        model = EfficientNetBN(model_config)
+        variant = model_params.get("model_variant", "efficientnet-b0")
+        model_display_name = f"EfficientNet ({variant})"
+    else:
+        raise ValueError(f"Unknown model_name: {model_name}. Choose 'resnet18' or 'efficientnet'")
+    
     model = model.to(device)
 
     # Count parameters
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print("Model: ResNet18")
+    print(f"Model: {model_display_name}")
     print(f"Total parameters: {total_params:,}")
     print(f"Trainable parameters: {trainable_params:,}")
 
@@ -467,8 +483,18 @@ def run_experiment(
         print("\n" + "=" * 60)
         print("SEMI-SUPERVISED SELF-CLEANING MODE")
         print("=" * 60)
+        
+        # Create model factory function based on selected model
+        def model_factory():
+            if model_name == "resnet18":
+                return ResNet18(model_config)
+            elif model_name == "efficientnet":
+                return EfficientNetBN(model_config)
+            else:
+                raise ValueError(f"Unknown model_name: {model_name}")
+        
         model, history = semi_supervised_self_cleaning(
-            lambda: ResNet18(model_config),
+            model_factory,
             train_loader,
             val_loader,
             device,
@@ -983,7 +1009,29 @@ def run_inference(
     # 2. Load Model from Checkpoint
     # =========================================================================
     print(f"\nLoading model from: {checkpoint_path}")
-    model, stats = ResNet18.load_from_checkpoint(checkpoint_path, map_location=device)
+    
+    # Load checkpoint to determine model type
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    model_config = checkpoint.get("config", {})
+    model_type = model_config.get("model_name", "resnet18").lower()
+    
+    # Determine which model class to use based on config
+    # First check if there's an explicit model_name in the config
+    if "model_variant" in model_config and "efficientnet" in model_config.get("model_variant", ""):
+        model_class = EfficientNetBN
+    elif model_type in ["resnet18", "resnet"]:
+        model_class = ResNet18
+    elif model_type in ["efficientnet"]:
+        model_class = EfficientNetBN
+    else:
+        # Default to ResNet18 for backward compatibility
+        model_class = ResNet18
+    
+    # Load model using the determined class
+    model = model_class(model_config)
+    model.load_state_dict(checkpoint["state_dict"])
+    stats = checkpoint.get("stats", {})
+    
     model.to(device)
     model.eval()
 

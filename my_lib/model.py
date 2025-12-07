@@ -5,6 +5,12 @@ import torch
 import torch.nn as nn
 from torchvision import models
 
+try:
+    from monai.networks.nets import EfficientNetBN as MONAIEfficientNetBN
+    MONAI_AVAILABLE = True
+except ImportError:
+    MONAI_AVAILABLE = False
+
 
 class AbstractCNN(nn.Module, ABC):
     def __init__(self, config: dict):
@@ -121,6 +127,64 @@ class ResNet18(AbstractCNN):
         # Always keep the head trainable
         for param in self.backbone.fc.parameters():
             param.requires_grad = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass returning raw logits."""
+        return self.backbone(x)
+
+
+class EfficientNetBN(AbstractCNN):
+    """
+    EfficientNet from MONAI for image classification.
+    Supports multiple variants (b0-b7) with pretrained ImageNet weights.
+
+    Config options:
+        - num_classes (int): Number of output classes (default: 4)
+        - model_variant (str): EfficientNet variant (default: "efficientnet-b0")
+                              Options: "efficientnet-b0" to "efficientnet-b7"
+        - pretrained (bool): Use ImageNet pretrained weights (default: True)
+        - freeze_backbone (bool): Freeze all layers except final FC (default: False)
+        - dropout (float): Dropout before final FC layer (default: 0.2)
+        - spatial_dims (int): Number of spatial dimensions (2 for 2D images, default: 2)
+    """
+
+    def __init__(self, config: dict):
+        super().__init__(config)
+
+        if not MONAI_AVAILABLE:
+            raise ImportError(
+                "MONAI is not installed. Install it with: pip install monai"
+            )
+
+        num_classes = config.get("num_classes", 4)
+        model_variant = config.get("model_variant", "efficientnet-b0")
+        pretrained = config.get("pretrained", True)
+        freeze_backbone = config.get("freeze_backbone", False)
+        dropout = config.get("dropout", 0.2)
+        spatial_dims = config.get("spatial_dims", 2)
+
+        # Create MONAI EfficientNet
+        # MONAI uses spatial_dims to distinguish 2D/3D
+        self.backbone = MONAIEfficientNetBN(
+            model_name=model_variant,
+            pretrained=pretrained,
+            spatial_dims=spatial_dims,
+            in_channels=3,
+            num_classes=num_classes,
+            dropout=dropout if dropout > 0 else None,
+        )
+
+        # Optionally freeze backbone layers (all except final classifier)
+        if freeze_backbone:
+            # Freeze all parameters first
+            for param in self.backbone.parameters():
+                param.requires_grad = False
+            
+            # Unfreeze the final classifier layer
+            # MONAI's EfficientNet has _fc as the final layer
+            if hasattr(self.backbone, '_fc'):
+                for param in self.backbone._fc.parameters():
+                    param.requires_grad = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass returning raw logits."""
