@@ -73,9 +73,9 @@ def train_one_epoch(
 
     # Accumulate metrics (using base loss without regularization for fair comparison)
     running_loss += base_loss * inputs.size(0)
-        predictions = logits.argmax(dim=1)
-        all_predictions.append(predictions.cpu().numpy())
-        all_targets.append(targets.cpu().numpy())
+    predictions = logits.argmax(dim=1)
+    all_predictions.append(predictions.cpu().numpy())
+    all_targets.append(targets.cpu().numpy())
 
     # Calculate epoch metrics
     epoch_loss = running_loss / len(train_loader.dataset)
