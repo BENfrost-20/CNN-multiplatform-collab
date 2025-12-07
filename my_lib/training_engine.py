@@ -56,19 +56,23 @@ def train_one_epoch(
         ):
             logits = model(inputs)
             loss = criterion(logits, targets)
+            
+            # Store base loss for metrics (without regularization)
+            base_loss = loss.item()
 
-            # Add L1 and L2 regularization
-            l1_norm = sum(p.abs().sum() for p in model.parameters())
-            l2_norm = sum(p.pow(2).sum() for p in model.parameters())
-            loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
+            # Add L1 and L2 regularization to loss for backprop only
+            if l1_lambda > 0 or l2_lambda > 0:
+                l1_norm = sum(p.abs().sum() for p in model.parameters())
+                l2_norm = sum(p.pow(2).sum() for p in model.parameters())
+                loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
 
         # Backward pass with gradient scaling
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
 
-        # Accumulate metrics
-        running_loss += loss.item() * inputs.size(0)
+    # Accumulate metrics (using base loss without regularization for fair comparison)
+    running_loss += base_loss * inputs.size(0)
         predictions = logits.argmax(dim=1)
         all_predictions.append(predictions.cpu().numpy())
         all_targets.append(targets.cpu().numpy())
