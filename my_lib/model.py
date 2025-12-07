@@ -38,7 +38,6 @@ class AbstractCNN(nn.Module, ABC):
             "stats": extra_stats or {},
         }
         torch.save(checkpoint, path)
-        print(f"-> Model saved to {path}")
 
     @classmethod
     def load_from_checkpoint(cls, path: str, map_location=None):
@@ -185,10 +184,8 @@ class ResNet50ABMIL(nn.Module):
         if pretrained:
             weights = ResNet50_Weights.IMAGENET1K_V2
             self.backbone = resnet50(weights=weights)
-            print("[ResNet50ABMIL] ResNet50 backbone loaded with ImageNet weights")
         else:
             self.backbone = resnet50(weights=None)
-            print("[ResNet50ABMIL] ResNet50 backbone loaded without pretrained weights")
 
         # Remove the final classification layer (fc)
         self.backbone = nn.Sequential(*list(self.backbone.children())[:-1])
@@ -196,9 +193,6 @@ class ResNet50ABMIL(nn.Module):
         if freeze:
             for param in self.backbone.parameters():
                 param.requires_grad = False
-            print("[ResNet50ABMIL] ResNet50 backbone frozen")
-        else:
-            print("[ResNet50ABMIL] ResNet50 backbone trainable")
 
     def extract_features(self, tiles: torch.Tensor) -> torch.Tensor:
         """
@@ -210,9 +204,11 @@ class ResNet50ABMIL(nn.Module):
         Returns:
             features: (N_tiles, 2048) - tile embeddings
         """
-        with torch.no_grad() if not self.backbone.training else torch.enable_grad():
-            features = self.backbone(tiles)  # (N_tiles, 2048, 1, 1)
-            features = features.squeeze(-1).squeeze(-1)  # (N_tiles, 2048)
+        # CRITICAL FIX: Don't use torch.no_grad() even with frozen backbone!
+        # Frozen params won't update, but we NEED gradients to flow through
+        # to the attention and classifier layers downstream.
+        features = self.backbone(tiles)  # (N_tiles, 2048, 1, 1)
+        features = features.squeeze(-1).squeeze(-1)  # (N_tiles, 2048)
 
         return features
 

@@ -1,5 +1,7 @@
 import gc
+import logging
 import os
+from datetime import datetime
 
 import numpy as np
 import torch
@@ -18,8 +20,46 @@ from my_lib.model import ResNet50ABMIL
 from my_lib.utils import log_metrics_to_tensorboard
 
 
+def setup_logger(experiment_name: str, log_dir: str = "logs"):
+    """Setup logger with both file and console handlers."""
+    os.makedirs(log_dir, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = os.path.join(log_dir, f"{experiment_name}_{timestamp}.log")
+
+    # Create logger
+    logger = logging.getLogger(experiment_name)
+    logger.setLevel(logging.INFO)
+    logger.handlers = []  # Clear existing handlers
+
+    # File handler - detailed logs
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setLevel(logging.DEBUG)
+    file_formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    file_handler.setFormatter(file_formatter)
+
+    # Console handler - essential logs only
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_formatter = logging.Formatter("%(message)s")
+    console_handler.setFormatter(console_formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+
+    return logger, log_file
+
+
 def train_one_epoch(
-    model, train_loader, criterion, optimizer, scaler, device, l1_lambda=0, l2_lambda=0
+    model,
+    train_loader,
+    criterion,
+    optimizer,
+    scaler,
+    device,
+    l1_lambda=0,
+    l2_lambda=0,
+    accumulation_steps=1,
 ):
     """
     Perform one complete training epoch through the entire training dataset.
@@ -33,6 +73,7 @@ def train_one_epoch(
         device (torch.device): Computing device ('cuda' for GPU, 'cpu' for CPU)
         l1_lambda (float): Lambda for L1 regularization
         l2_lambda (float): Lambda for L2 regularization
+        accumulation_steps (int): Number of batches to accumulate gradients before optimizer step (default: 1)
 
     Returns:
         tuple: (average_loss, f1 score) - Training loss and f1 score for this epoch
@@ -43,6 +84,9 @@ def train_one_epoch(
     all_predictions = []
     all_targets = []
     n_samples = 0
+
+    # Zero gradients at the start of epoch
+    optimizer.zero_grad(set_to_none=True)
 
     # Iterate through training batches
     for batch_idx, (inputs, targets) in enumerate(train_loader):
@@ -58,9 +102,6 @@ def train_one_epoch(
 
         targets = targets.to(device)
 
-        # Clear gradients from previous step
-        optimizer.zero_grad(set_to_none=True)
-
         # Forward pass - DISABLE mixed precision to prevent FP16 NaN issues
         # with torch.amp.autocast(
         #     device_type=device.type, enabled=(device.type == "cuda")
@@ -74,17 +115,25 @@ def train_one_epoch(
             l2_norm = sum(p.pow(2).sum() for p in model.parameters() if p.requires_grad)
             loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
 
+        # Scale loss by accumulation steps (average loss across accumulated batches)
+        loss = loss / accumulation_steps
+
         # Backward pass - no gradient scaling needed without mixed precision
         loss.backward()
 
-        # Gradient clipping to prevent exploding gradients
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        # Only update weights every accumulation_steps batches
+        if (batch_idx + 1) % accumulation_steps == 0 or (batch_idx + 1) == len(
+            train_loader
+        ):
+            # Gradient clipping to prevent exploding gradients
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-        optimizer.step()
-        # scaler.update()  # Not needed without mixed precision
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            # scaler.update()  # Not needed without mixed precision
 
-        # Check for NaN loss
-        loss_value = loss.item()
+        # Check for NaN loss (multiply by accumulation_steps to get true loss)
+        loss_value = loss.item() * accumulation_steps
         if np.isnan(loss_value) or np.isinf(loss_value):
             print(f"Warning: NaN/Inf loss detected at batch {batch_idx}")
             continue
@@ -142,34 +191,19 @@ def validate_one_epoch(model, val_loader, criterion, device):
             if isinstance(inputs, list):
                 inputs = [x.to(device) for x in inputs]
                 batch_size = len(inputs)
-                # Debug first batch
-                if batch_idx == 0:
-                    first_tiles = inputs[0]
-                    print(
-                        f"First val batch - tiles shape: {first_tiles.shape}, stats: min={first_tiles.min():.3f}, max={first_tiles.max():.3f}, mean={first_tiles.mean():.3f}"
-                    )
             else:
                 inputs = inputs.to(device)
                 batch_size = inputs.size(0)
 
             targets = targets.to(device)
 
-            # Forward pass - DISABLE mixed precision to prevent FP16 NaN issues
-            # with torch.amp.autocast(
-            #     device_type=device.type, enabled=(device.type == "cuda")
-            # ):
+            # Forward pass
             logits = model(inputs)
             loss = criterion(logits, targets)
-
-            # Debug first batch
-            if batch_idx == 0:
-                print(f"First val logits: {logits[0]}, target: {targets[0]}")
-                print(f"First val loss: {loss.item()}")
 
             # Check for NaN loss
             loss_value = loss.item()
             if np.isnan(loss_value) or np.isinf(loss_value):
-                print("Warning: NaN/Inf loss detected in validation")
                 continue
 
             # Accumulate metrics
@@ -181,9 +215,6 @@ def validate_one_epoch(model, val_loader, criterion, device):
 
     # Calculate epoch metrics
     if n_samples == 0:
-        print(
-            "Warning: All validation batches had NaN/Inf loss - returning fallback values"
-        )
         return float("inf"), 0.0
 
     epoch_loss = running_loss / n_samples
@@ -212,6 +243,8 @@ def fit(
     writer=None,
     verbose=10,
     experiment_name="",
+    accumulation_steps=1,
+    logger=None,
 ):
     """
     Train the neural network model on the training data and validate on the validation data.
@@ -234,10 +267,19 @@ def fit(
         writer (SummaryWriter, optional): TensorBoard SummaryWriter object for logging (default: None)
         verbose (int, optional): Frequency of printing training progress (default: 10)
         experiment_name (str, optional): Experiment name for saving models (default: "")
+        accumulation_steps (int, optional): Number of batches to accumulate gradients before optimizer step (default: 1)
+        logger (logging.Logger, optional): Logger instance for file and console output (default: None)
 
     Returns:
         tuple: (model, training_history) - Trained model and metrics history
     """
+
+    def log(msg, level="info"):
+        """Helper to log to both logger and print."""
+        if logger:
+            getattr(logger, level)(msg)
+        else:
+            print(msg)
 
     # Initialize metrics tracking
     training_history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
@@ -248,7 +290,7 @@ def fit(
         best_metric = float("-inf") if mode == "max" else float("inf")
         best_epoch = 0
 
-    print(f"Training {epochs} epochs...")
+    log(f"\nTraining for {epochs} epochs (patience={patience})...")
 
     # Main training loop: iterate through epochs
     for epoch in range(1, epochs + 1):
@@ -262,6 +304,7 @@ def fit(
             device,
             l1_lambda,
             l2_lambda,
+            accumulation_steps,
         )
 
         # Evaluate model on validation data without updating weights
@@ -282,10 +325,10 @@ def fit(
         # Print progress every N epochs or on first epoch
         if verbose > 0:
             if epoch % verbose == 0 or epoch == 1:
-                print(
+                log(
                     f"Epoch {epoch:3d}/{epochs} | "
-                    f"Train: Loss={train_loss:.4f}, F1 Score={train_f1:.4f} | "
-                    f"Val: Loss={val_loss:.4f}, F1 Score={val_f1:.4f}"
+                    f"Train Loss: {train_loss:.4f}, F1: {train_f1:.4f} | "
+                    f"Val Loss: {val_loss:.4f}, F1: {val_f1:.4f}"
                 )
 
         # Early stopping logic: monitor metric and save best model
@@ -303,10 +346,13 @@ def fit(
                 # Save state dict for quick restore during training
                 torch.save(model.state_dict(), "models/" + experiment_name + "_best.pt")
                 patience_counter = 0
+                log(f"  ✓ New best {evaluation_metric}: {best_metric:.4f}")
             else:
                 patience_counter += 1
                 if patience_counter >= patience:
-                    print(f"Early stopping triggered after {epoch} epochs.")
+                    log(
+                        f"\nEarly stopping at epoch {epoch} (no improvement for {patience} epochs)"
+                    )
                     break
 
     # Restore best model weights if early stopping was used
@@ -314,8 +360,8 @@ def fit(
         model.load_state_dict(
             torch.load("models/" + experiment_name + "_best.pt", weights_only=True)
         )
-        print(
-            f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
+        log(
+            f"Restored best model from epoch {best_epoch} ({evaluation_metric}={best_metric:.4f})"
         )
 
     # Close TensorBoard writer
@@ -349,6 +395,7 @@ def run_experiment(
             - evaluation_metric (str): Metric to monitor for early stopping (default: "val_f1")
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
+            - accumulation_steps (int): Gradient accumulation steps for simulating larger batches (default: 1)
 
         model_params_dict: Dictionary containing ResNet50ABMIL constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
@@ -376,6 +423,7 @@ def run_experiment(
         "evaluation_metric": "val_f1",
         "seed": 42,
         "verbose": 1,
+        "accumulation_steps": 1,
     }
     if hyperparams_dict is None:
         hyperparams_dict = {}
@@ -408,24 +456,32 @@ def run_experiment(
     evaluation_metric = hyperparams["evaluation_metric"]
     seed = hyperparams["seed"]
     verbose = hyperparams["verbose"]
+    accumulation_steps = hyperparams["accumulation_steps"]
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
+    # Setup logger
+    logger, log_file = setup_logger(experiment_name)
+    logger.info("=" * 60)
+    logger.info(f"EXPERIMENT: {experiment_name}")
+    logger.info("=" * 60)
+    logger.info(f"Log file: {log_file}")
+
     # Device setup
     if torch.cuda.is_available():
         device = torch.device("cuda")
-        print(f"Using device: {device}")
+        logger.info("Device: CUDA GPU")
         torch.cuda.empty_cache()
         gc.collect()
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
-        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
+        logger.info("Device: Apple Silicon GPU (MPS)")
     else:
         device = torch.device("cpu")
-        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
+        logger.info("Device: CPU")
 
     # Create models directory
     os.makedirs("models", exist_ok=True)
@@ -433,23 +489,33 @@ def run_experiment(
     # =========================================================================
     # 1. Load Tiled Data
     # =========================================================================
-    print("\n" + "=" * 60)
-    print("LOADING TILED DATA")
-    print("=" * 60)
+    logger.info("\n" + "=" * 60)
+    logger.info("DATA LOADING")
+    logger.info("=" * 60)
+
+    # Get augmentation setting from hyperparams (default: enabled)
+    enable_augmentation = hyperparams.get("enable_augmentation", True)
+    augment_prob = hyperparams.get("augment_prob", 0.8)
 
     train_loader, val_loader, dataset_info = prepare_tiled_dataloaders(
         data_dir=data_dir,
         batch_size=batch_size,
         val_split=val_split,
+        enable_augmentation=enable_augmentation,
+        augment_prob=augment_prob,
         seed=seed,
     )
+
+    logger.info(f"Train samples: {len(train_loader.dataset)}")
+    logger.info(f"Val samples: {len(val_loader.dataset)}")
+    logger.info(f"Augmentation: {dataset_info['augmentation']}")
 
     # =========================================================================
     # 2. Create ResNet50ABMIL Model
     # =========================================================================
-    print("\n" + "=" * 60)
-    print("CREATING MODEL")
-    print("=" * 60)
+    logger.info("\n" + "=" * 60)
+    logger.info("MODEL INITIALIZATION")
+    logger.info("=" * 60)
 
     # Build model config from model_params, adding experiment_name
     model_config = {
@@ -463,10 +529,12 @@ def run_experiment(
     # Count parameters (only trainable ones matter since backbone is frozen)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print("Model: ResNet50ABMIL (ResNet50 backbone)")
-    print(f"Total parameters: {total_params:,}")
-    print(f"Trainable parameters: {trainable_params:,}")
-    print(f"Backbone frozen: {model_params['freeze_backbone']}")
+    logger.info("Architecture: ResNet50-ABMIL")
+    logger.info(f"Total params: {total_params:,}")
+    logger.info(f"Trainable params: {trainable_params:,}")
+    logger.info(
+        f"Backbone: {'Frozen' if model_params['freeze_backbone'] else 'Trainable'}"
+    )
 
     # =========================================================================
     # 3. Setup Training Components
@@ -486,19 +554,19 @@ def run_experiment(
     use_tensorboard = hyperparams.get("use_tensorboard", True) and TENSORBOARD_AVAILABLE
     if use_tensorboard:
         writer = SummaryWriter(f"runs/{experiment_name}")
+        logger.info(f"TensorBoard: runs/{experiment_name}")
     else:
         writer = None
-        if not TENSORBOARD_AVAILABLE:
-            print("[Warning] TensorBoard not available, skipping TensorBoard logging")
-        else:
-            print("[Info] TensorBoard disabled in hyperparameters")
 
     # =========================================================================
     # 4. Train Model
     # =========================================================================
-    print("\n" + "=" * 60)
-    print("TRAINING")
-    print("=" * 60)
+    logger.info("\n" + "=" * 60)
+    logger.info("TRAINING")
+    logger.info("=" * 60)
+    logger.info(f"Learning rate: {lr}")
+    logger.info(f"Batch size: {batch_size} (grad accumulation: {accumulation_steps}x)")
+    logger.info(f"Weight decay: {weight_decay}")
 
     model, history = fit(
         model=model,
@@ -518,18 +586,20 @@ def run_experiment(
         writer=writer,
         verbose=verbose,
         experiment_name=experiment_name,
+        accumulation_steps=accumulation_steps,
+        logger=logger,
     )
 
     # =========================================================================
     # 5. Final Summary
     # =========================================================================
-    print("\n" + "=" * 60)
-    print("TRAINING COMPLETE")
-    print("=" * 60)
+    logger.info("\\n" + "=" * 60)
+    logger.info("TRAINING COMPLETE")
+    logger.info("=" * 60)
 
     best_val_f1 = max(history["val_f1"])
     best_epoch = history["val_f1"].index(best_val_f1) + 1
-    print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
+    logger.info(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
 
     # Save the model using ResNet50ABMIL's save_checkpoint method
     checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
@@ -543,7 +613,8 @@ def run_experiment(
             "label_to_idx": dataset_info["label_to_idx"],
         },
     )
-    print(f"TensorBoard logs: runs/{experiment_name}")
+    logger.info(f"Model saved: {checkpoint_path}")
+    logger.info(f"Log file: {log_file}")
 
     # =========================================================================
     # 6. Log to CSV
@@ -555,6 +626,8 @@ def run_experiment(
         best_epoch=best_epoch,
         csv_path="experiment_log.csv",
     )
+
+    logger.info("=" * 60 + "\\n")
 
     return model, history, dataset_info
 

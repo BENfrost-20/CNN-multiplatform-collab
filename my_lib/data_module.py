@@ -159,31 +159,42 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
 # =============================================================================
 
 
-def crop_black_borders(img: np.ndarray, tol: int = 10) -> np.ndarray:
+def crop_black_borders(
+    img: np.ndarray, tol: int = 10, mask: np.ndarray = None
+) -> tuple:
     """
     Removes black padding/gradients by finding bounding box of non-black pixels.
+    Optionally crops a corresponding mask using the same boundaries.
 
     Args:
         img: Input image (BGR or RGB format)
         tol: Tolerance threshold for what counts as black
+        mask: Optional mask to crop using the same boundaries as the image
 
     Returns:
-        Cropped image with black borders removed
+        If mask is None: cropped image
+        If mask is provided: tuple of (cropped_image, cropped_mask)
     """
     if img is None:
-        return img
+        return (img, mask) if mask is not None else img
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
-    _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    _, thresh_mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(
+        thresh_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
 
     if contours:
         c = max(contours, key=cv2.contourArea)
         x, y, w, h = cv2.boundingRect(c)
         if w > 50 and h > 50:
-            return img[y : y + h, x : x + w]
+            cropped_img = img[y : y + h, x : x + w]
+            if mask is not None:
+                cropped_mask = mask[y : y + h, x : x + w]
+                return cropped_img, cropped_mask
+            return cropped_img
 
-    return img
+    return (img, mask) if mask is not None else img
 
 
 def remove_background(
@@ -435,7 +446,9 @@ def _create_tile_acceptance_map(
     return result
 
 
-def _create_grid_panel(images: list, grid_size: int = 5, cell_size: int = 300) -> np.ndarray:
+def _create_grid_panel(
+    images: list, grid_size: int = 5, cell_size: int = 300
+) -> np.ndarray:
     """
     Create a grid panel of preprocessed images with labels.
 
@@ -447,30 +460,36 @@ def _create_grid_panel(images: list, grid_size: int = 5, cell_size: int = 300) -
     Returns:
         Grid panel image in BGR format
     """
-    canvas = np.ones((grid_size * cell_size, grid_size * cell_size, 3), dtype=np.uint8) * 255
-    
-    for i, (img_bgr, filename) in enumerate(images[:grid_size * grid_size]):
+    canvas = (
+        np.ones((grid_size * cell_size, grid_size * cell_size, 3), dtype=np.uint8) * 255
+    )
+
+    for i, (img_bgr, filename) in enumerate(images[: grid_size * grid_size]):
         # Resize image to fit cell
-        img_resized = cv2.resize(img_bgr, (cell_size, cell_size), interpolation=cv2.INTER_AREA)
-        
+        img_resized = cv2.resize(
+            img_bgr, (cell_size, cell_size), interpolation=cv2.INTER_AREA
+        )
+
         # Extract ID from filename
         text_id = os.path.splitext(filename)[0]
-        
+
         # Draw text on image
         font = cv2.FONT_HERSHEY_SIMPLEX
         scale = 0.6 if len(text_id) > 15 else 0.8
         thick = 2
         pos = (10, 30)
-        
+
         # Black outline
         cv2.putText(img_resized, text_id, pos, font, scale, (0, 0, 0), thick + 2)
         # White text
         cv2.putText(img_resized, text_id, pos, font, scale, (255, 255, 255), thick)
-        
+
         # Place in grid
         r, c = i // grid_size, i % grid_size
-        canvas[r * cell_size:(r + 1) * cell_size, c * cell_size:(c + 1) * cell_size] = img_resized
-    
+        canvas[
+            r * cell_size : (r + 1) * cell_size, c * cell_size : (c + 1) * cell_size
+        ] = img_resized
+
     return canvas
 
 
@@ -488,6 +507,8 @@ def preprocess_images(
     blur_ksize: int = 5,
     remove_specs: bool = True,
     tissue_threshold: float = 0.025,
+    use_roi_masks: bool = False,
+    roi_threshold: float = 0.01,
     mean: list = None,
     std: list = None,
     save_visualizations: bool = False,
@@ -527,6 +548,8 @@ def preprocess_images(
         blur_ksize: Kernel size for Gaussian blur in background removal (default 5, must be odd)
         remove_specs: Whether to remove small isolated specs/noise (default True)
         tissue_threshold: Minimum fraction of non-background pixels to keep tile (default 0.05 = 5%)
+        use_roi_masks: Whether to use ROI masks to filter tiles (default False)
+        roi_threshold: Minimum fraction of ROI pixels in tile to keep it (default 0.01 = 1%)
         mean: RGB means for normalization (default ImageNet)
         std: RGB stds for normalization (default ImageNet)
         save_visualizations: Whether to save visualization images (default False)
@@ -546,7 +569,7 @@ def preprocess_images(
         os.makedirs(os.path.join(viz_dir, "tile_maps"), exist_ok=True)
         os.makedirs(os.path.join(viz_dir, "grid_panels"), exist_ok=True)
         print(f"Visualizations will be saved to: {viz_dir}")
-        
+
         # Collect preprocessed images for grid panels
         preprocessed_images_collection = []
 
@@ -582,7 +605,9 @@ def preprocess_images(
         if len(manual_exclude) > 0:
             print(f"Manual exclusion examples: {list(manual_exclude)[:5]}")
     elif exclude_list_json:
-        print(f"Warning: exclude_list_json specified but file not found: {exclude_list_json}")
+        print(
+            f"Warning: exclude_list_json specified but file not found: {exclude_list_json}"
+        )
 
     print(f"Total samples to exclude: {len(exclude_set)}")
     if len(exclude_set) > 0:
@@ -697,6 +722,11 @@ def preprocess_images(
     print(
         f"Tissue threshold: {tissue_threshold * 100:.1f}% (tiles with less tissue will be pruned)"
     )
+    print(f"ROI mask filtering: {'enabled' if use_roi_masks else 'disabled'}")
+    if use_roi_masks:
+        print(
+            f"ROI threshold: {roi_threshold * 100:.1f}% (tiles with less ROI will be pruned)"
+        )
     print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
 
     for _, row in tqdm(labels_df.iterrows(), total=len(labels_df), desc="Processing"):
@@ -716,6 +746,19 @@ def preprocess_images(
             stats["failed"] += 1
             continue
 
+        # Load ROI mask if enabled
+        roi_mask = None
+        if use_roi_masks:
+            mask_filename = f"mask_{base_name.split('_')[-1]}.png"
+            mask_path = os.path.join(input_dir, mask_filename)
+            if os.path.exists(mask_path):
+                roi_mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                if roi_mask is not None:
+                    # Binarize mask (255 -> 1, 0 -> 0)
+                    roi_mask = (roi_mask > 127).astype(np.uint8)
+            else:
+                print(f"\nWarning: ROI mask not found for {filename}: {mask_path}")
+
         try:
             # Load image
             image = cv2.imread(input_path)
@@ -726,8 +769,11 @@ def preprocess_images(
             # Store original for visualization
             original_image = image.copy() if save_visualizations else None
 
-            # Crop black borders
-            image = crop_black_borders(image, tol=10)
+            # Crop black borders (crop both image and mask together if mask exists)
+            if roi_mask is not None:
+                image, roi_mask = crop_black_borders(image, tol=10, mask=roi_mask)
+            else:
+                image = crop_black_borders(image, tol=10)
 
             # Remove background
             if remove_bg:
@@ -743,6 +789,23 @@ def preprocess_images(
 
             # Pad to be divisible by tile_size
             image = pad_to_divisible(image, tile_size)
+
+            # Pad ROI mask to match if it exists
+            if roi_mask is not None:
+                # Pad mask with zeros (no ROI in padded regions)
+                h, w = image.shape[:2]
+                pad_h = h - roi_mask.shape[0]
+                pad_w = w - roi_mask.shape[1]
+                if pad_h > 0 or pad_w > 0:
+                    roi_mask = cv2.copyMakeBorder(
+                        roi_mask,
+                        top=0,
+                        bottom=pad_h,
+                        left=0,
+                        right=pad_w,
+                        borderType=cv2.BORDER_CONSTANT,
+                        value=0,
+                    )
 
             # Convert BGR to RGB
             image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -761,11 +824,11 @@ def preprocess_images(
                     # Only count pixels that fall within the original image bounds
                     y_end = min(y + tile_size, orig_h)
                     x_end = min(x + tile_size, orig_w)
-                    
+
                     # If tile extends beyond original image, only check the valid region
                     valid_h = max(0, y_end - y)
                     valid_w = max(0, x_end - x)
-                    
+
                     if valid_h == 0 or valid_w == 0:
                         # Tile is completely in padded region, skip it
                         stats["total_tiles"] += 1
@@ -773,21 +836,33 @@ def preprocess_images(
                         if save_visualizations:
                             row_tiles.append(0)  # Rejected
                         continue
-                    
+
                     # Only check tissue content in the valid (non-padded) region
                     valid_tile = tile[:valid_h, :valid_w]
-                    
+
                     # Check tissue content (white background is 255, 255, 255)
                     # Compute fraction of non-white pixels in the valid region
                     white_mask = np.all(valid_tile >= 250, axis=-1)
-                    tissue_fraction = 1.0 - (
-                        np.sum(white_mask) / (valid_h * valid_w)
-                    )
+                    tissue_fraction = 1.0 - (np.sum(white_mask) / (valid_h * valid_w))
+
+                    # Binary mask for tissue acceptance
+                    tissue_accepted = tissue_fraction >= tissue_threshold
+
+                    # Binary mask for ROI acceptance (if enabled)
+                    roi_accepted = True
+                    if use_roi_masks and roi_mask is not None:
+                        # Extract corresponding region from ROI mask
+                        roi_tile = roi_mask[y : y + tile_size, x : x + tile_size]
+                        valid_roi_tile = roi_tile[:valid_h, :valid_w]
+
+                        # Calculate fraction of ROI pixels in valid region
+                        roi_fraction = np.sum(valid_roi_tile) / (valid_h * valid_w)
+                        roi_accepted = roi_fraction >= roi_threshold
 
                     stats["total_tiles"] += 1
 
-                    # Keep tile only if it has sufficient tissue
-                    if tissue_fraction >= tissue_threshold:
+                    # Keep tile only if it passes BOTH tissue and ROI checks
+                    if tissue_accepted and roi_accepted:
                         tiles.append(tile)
                         if save_visualizations:
                             row_tiles.append(1)  # Accepted
@@ -795,6 +870,13 @@ def preprocess_images(
                         stats["pruned_tiles"] += 1
                         if save_visualizations:
                             row_tiles.append(0)  # Rejected
+
+                        # Warning if tile has ROI but was pruned (likely due to tissue threshold)
+                        if use_roi_masks and roi_mask is not None:
+                            if roi_fraction > 0 and not tissue_accepted:
+                                print(
+                                    f"\nWarning: Tile with {roi_fraction * 100:.2f}% ROI pruned in {filename} at (y={y}, x={x}) - failed tissue threshold ({tissue_fraction * 100:.2f}% < {tissue_threshold * 100:.1f}%)"
+                                )
 
                 if save_visualizations:
                     tile_acceptance_map.append(row_tiles)
@@ -839,7 +921,9 @@ def preprocess_images(
                     cv2.imwrite(tile_map_path, viz_tile_map)
 
                     # 3. Add to grid panel collection (store filename and preprocessed image)
-                    preprocessed_images_collection.append((base_name, preprocessed_image))
+                    preprocessed_images_collection.append(
+                        (base_name, preprocessed_image)
+                    )
 
                 except Exception as viz_error:
                     print(
@@ -884,23 +968,25 @@ def preprocess_images(
         print("\n=== Generating 5x5 Grid Panels ===")
         grid_size = 25  # 5x5 grid
         num_grids = (len(preprocessed_images_collection) + grid_size - 1) // grid_size
-        
+
         for grid_idx in range(num_grids):
             start_idx = grid_idx * grid_size
             end_idx = min(start_idx + grid_size, len(preprocessed_images_collection))
             batch = preprocessed_images_collection[start_idx:end_idx]
-            
+
             # Extract images and names in correct order (img, name) for _create_grid_panel
             batch_images = [(img, name) for name, img in batch]
-            
+
             # Create grid panel
             grid_panel = _create_grid_panel(batch_images, grid_size=5, cell_size=300)
-            
+
             # Save grid panel
             grid_path = os.path.join(viz_dir, "grid_panels", f"grid_{grid_idx:03d}.jpg")
             cv2.imwrite(grid_path, grid_panel)
-        
-        print(f"Created {num_grids} grid panel(s) with {len(preprocessed_images_collection)} images")
+
+        print(
+            f"Created {num_grids} grid panel(s) with {len(preprocessed_images_collection)} images"
+        )
         print(f"Grid panels saved to: {os.path.join(viz_dir, 'grid_panels')}")
 
     return stats
@@ -929,6 +1015,7 @@ class TiledImageDataset(Dataset):
         labels_csv: str,
         training: bool = True,
         augment_prob: float = 0.8,
+        enable_augmentation: bool = True,
     ):
         """
         Args:
@@ -936,10 +1023,12 @@ class TiledImageDataset(Dataset):
             labels_csv: Path to labels CSV file
             training: If True, apply aggressive augmentation during __getitem__
             augment_prob: Probability of applying augmentation (default 0.8)
+            enable_augmentation: If False, disable all augmentation even if training=True (default True)
         """
         self.data_dir = data_dir
         self.training = training
         self.augment_prob = augment_prob
+        self.enable_augmentation = enable_augmentation
 
         # Load labels
         labels_df = pd.read_csv(labels_csv)
@@ -950,8 +1039,8 @@ class TiledImageDataset(Dataset):
         self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
         self.num_classes = len(unique_labels)
 
-        # Setup aggressive augmentation for training
-        if self.training:
+        # Setup aggressive augmentation for training (only if enabled)
+        if self.training and self.enable_augmentation:
             self.augmentation = transforms.Compose(
                 [
                     # Geometric transforms
@@ -990,8 +1079,6 @@ class TiledImageDataset(Dataset):
             if os.path.exists(pt_path):
                 label_idx = self.label_to_idx[row["label"]]
                 self.samples.append((pt_path, label_idx))
-
-        print(f"TiledDataset created with {len(self.samples)} samples")
 
     def __len__(self):
         return len(self.samples)
@@ -1233,6 +1320,7 @@ def prepare_tiled_dataloaders(
     batch_size: int = 1,
     val_split: float = 0.2,
     augment_prob: float = 0.8,
+    enable_augmentation: bool = True,
     seed: int = 42,
 ):
     """
@@ -1249,6 +1337,7 @@ def prepare_tiled_dataloaders(
         batch_size: Batch size (default 1 since tile count varies)
         val_split: Fraction of data to use for validation
         augment_prob: Probability of applying augmentation to training samples (default 0.8)
+        enable_augmentation: If False, disable all augmentation even for training (default True)
         seed: Random seed for reproducibility
 
     Returns:
@@ -1258,18 +1347,20 @@ def prepare_tiled_dataloaders(
     if labels_csv is None:
         labels_csv = os.path.join(os.path.dirname(data_dir), "train_labels_clean.csv")
 
-    # Create datasets - train with augmentation, val without
+    # Create datasets - train with augmentation (if enabled), val without
     train_dataset = TiledImageDataset(
         data_dir=data_dir,
         labels_csv=labels_csv,
         training=True,
         augment_prob=augment_prob,
+        enable_augmentation=enable_augmentation,
     )
 
     val_dataset = TiledImageDataset(
         data_dir=data_dir,
         labels_csv=labels_csv,
         training=False,  # No augmentation for validation
+        enable_augmentation=False,
     )
 
     # Stratified split using indices from train_dataset
@@ -1310,12 +1401,9 @@ def prepare_tiled_dataloaders(
         "idx_to_label": train_dataset.idx_to_label,
         "train_size": len(train_idx),
         "val_size": len(val_idx),
-        "augmentation": "enabled" if augment_prob > 0 else "disabled",
+        "augmentation": "enabled"
+        if (enable_augmentation and augment_prob > 0)
+        else "disabled",
     }
-
-    print("\n=== Tiled DataLoaders Ready ===")
-    print(
-        f"Train: {len(train_idx)} samples (augmentation: {augment_prob * 100:.0f}%), Val: {len(val_idx)} samples"
-    )
 
     return train_loader, val_loader, dataset_info
