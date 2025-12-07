@@ -165,13 +165,14 @@ class EfficientNetBN(AbstractCNN):
 
         # Create MONAI EfficientNet
         # MONAI uses spatial_dims to distinguish 2D/3D
+        # Note: MONAI's EfficientNetBN uses 'dropout_rate' instead of 'dropout'
         self.backbone = MONAIEfficientNetBN(
             model_name=model_variant,
             pretrained=pretrained,
             spatial_dims=spatial_dims,
             in_channels=3,
             num_classes=num_classes,
-            dropout=dropout if dropout > 0 else None,
+            dropout_rate=dropout,
         )
 
         # Optionally freeze backbone layers (all except final classifier)
