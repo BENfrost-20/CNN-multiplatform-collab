@@ -813,6 +813,7 @@ def preprocess_images(
             # Extract tiles and filter out background-only tiles
             h, w = image.shape[:2]
             tiles = []
+            roi_densities = []  # Track ROI density (fraction of ROI pixels) for each tile
             tile_acceptance_map = [] if save_visualizations else None
 
             for y in range(0, h - tile_size + 1, stride):
@@ -850,6 +851,7 @@ def preprocess_images(
 
                     # Binary mask for ROI acceptance (if enabled)
                     roi_accepted = True
+                    roi_fraction = 0.0  # Default: no ROI
                     if use_roi_masks and roi_mask is not None:
                         # Extract corresponding region from ROI mask
                         roi_tile = roi_mask[y : y + tile_size, x : x + tile_size]
@@ -864,6 +866,9 @@ def preprocess_images(
                     # Keep tile only if it passes BOTH tissue and ROI checks
                     if tissue_accepted and roi_accepted:
                         tiles.append(tile)
+                        roi_densities.append(
+                            float(roi_fraction)
+                        )  # Store ROI density for this tile
                         if save_visualizations:
                             row_tiles.append(1)  # Accepted
                     else:
@@ -895,8 +900,12 @@ def preprocess_images(
             # Convert to tensor: (N, H, W, C) -> (N, C, H, W)
             tiles_tensor = torch.from_numpy(tiles).permute(0, 3, 1, 2)
 
-            # Save as .pt file
-            torch.save(tiles_tensor, output_path)
+            # Save as dictionary with tiles and ROI density metadata
+            data_dict = {
+                "tiles": tiles_tensor,
+                "roi_densities": roi_densities,  # List of floats, one per tile
+            }
+            torch.save(data_dict, output_path)
             stats["processed"] += 1
 
             # Generate visualizations
@@ -1087,7 +1096,18 @@ class TiledImageDataset(Dataset):
         pt_path, label = self.samples[idx]
 
         # Load pre-computed tiles (already normalized)
-        tiles = torch.load(pt_path)  # Shape: (N_tiles, 3, H, W)
+        data = torch.load(pt_path)
+
+        # Handle both old format (tensor) and new format (dict with ROI metadata)
+        if isinstance(data, dict):
+            tiles = data["tiles"]  # Shape: (N_tiles, 3, H, W)
+            roi_densities = data.get(
+                "roi_densities", [0.0] * tiles.shape[0]
+            )  # Default to 0.0 if missing
+        else:
+            # Backward compatibility: old format is just the tensor
+            tiles = data
+            roi_densities = [0.0] * tiles.shape[0]  # No ROI info in old format
 
         # Apply aggressive augmentation during training
         if (
@@ -1103,7 +1123,8 @@ class TiledImageDataset(Dataset):
                 augmented_tiles.append(augmented_tile)
             tiles = torch.stack(augmented_tiles, dim=0)
 
-        return tiles, label
+        # Return tiles, label, and ROI densities
+        return tiles, label, roi_densities
 
     @property
     def targets(self):
@@ -1113,7 +1134,14 @@ class TiledImageDataset(Dataset):
     def get_tile_info(self, idx: int) -> dict:
         """Get tiling information for a specific sample."""
         pt_path, _ = self.samples[idx]
-        tiles = torch.load(pt_path)
+        data = torch.load(pt_path)
+
+        # Handle both old format (tensor) and new format (dict)
+        if isinstance(data, dict):
+            tiles = data["tiles"]
+        else:
+            tiles = data
+
         n_tiles = tiles.shape[0]
         tile_size = tiles.shape[2]  # Assuming square tiles
 
@@ -1135,10 +1163,12 @@ def tiled_collate_fn(batch):
     Returns:
         tiles_list: List of (N_tiles, 3, 224, 224) tensors
         labels: Tensor of labels
+        roi_densities_list: List of ROI density lists (one list per sample)
     """
     tiles_list = [item[0] for item in batch]
     labels = torch.tensor([item[1] for item in batch])
-    return tiles_list, labels
+    roi_densities_list = [item[2] for item in batch]
+    return tiles_list, labels, roi_densities_list
 
 
 # =============================================================================
