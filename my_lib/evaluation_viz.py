@@ -356,7 +356,6 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
     model.eval()
     
     # Determine the feature extraction layer based on model structure
-    # ResNet18 stores the convolutional backbone in 'backbone' attribute
     target_layer = None
     if hasattr(model, 'backbone'):
         backbone = model.backbone
@@ -364,11 +363,20 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
         if hasattr(backbone, 'layer4'):
             # Get the last block of the last layer
             target_layer = backbone.layer4[-1].conv2
+        # EfficientNet from MONAI has a different structure
+        elif hasattr(backbone, '_conv_head'):
+            # MONAI EfficientNet uses _conv_head as the final conv layer
+            target_layer = backbone._conv_head
         elif hasattr(backbone, 'features'):
+            # Generic fallback for models with features attribute
             target_layer = backbone.features[-1]
     
     if target_layer is None:
         print("Error: Could not identify feature extraction layer in model")
+        print(f"Model structure: {type(model)}")
+        if hasattr(model, 'backbone'):
+            print(f"Backbone type: {type(model.backbone)}")
+            print(f"Backbone attributes: {[attr for attr in dir(model.backbone) if not attr.startswith('_')][:20]}")
         return
     
     # Storage for activations captured from hook
