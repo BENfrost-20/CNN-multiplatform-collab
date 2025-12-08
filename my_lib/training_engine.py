@@ -460,7 +460,21 @@ def run_experiment(
     # Calculate class weights to handle imbalanced classes
     # This ensures minority classes are weighted more heavily
     from collections import Counter
-    class_counts = Counter(train_loader.dataset.targets)
+    
+    # Access targets from the underlying dataset (Subset wraps the original dataset)
+    subset = train_loader.dataset
+    underlying_dataset = subset.dataset
+    train_indices = subset.indices
+    
+    # Get targets for training samples only
+    if hasattr(underlying_dataset, 'targets'):
+        train_targets = [underlying_dataset.targets[i] for i in train_indices]
+    elif hasattr(underlying_dataset, 'labels'):
+        train_targets = [underlying_dataset.labels[i] for i in train_indices]
+    else:
+        raise AttributeError("Dataset must have 'targets' or 'labels' attribute")
+    
+    class_counts = Counter(train_targets)
     num_classes = len(class_counts)
     total_samples = sum(class_counts.values())
     class_weights = torch.tensor([total_samples / (num_classes * class_counts[i]) for i in range(num_classes)], dtype=torch.float32).to(device)
