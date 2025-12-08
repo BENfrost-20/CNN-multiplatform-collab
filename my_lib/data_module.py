@@ -721,9 +721,9 @@ class FilteredImageDataset(Dataset):
         
         # Find the largest connected component (excluding background label=0)
         largest_label = 1
-        largest_area = cv2.countNonZero(labels_map == 1)
+        largest_area = cv2.countNonZero((labels_map == 1).astype(np.uint8))
         for label_id in range(2, num_labels):
-            area = cv2.countNonZero(labels_map == label_id)
+            area = cv2.countNonZero((labels_map == label_id).astype(np.uint8))
             if area > largest_area:
                 largest_area = area
                 largest_label = label_id
