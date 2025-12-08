@@ -163,21 +163,23 @@ def train_one_epoch(
         ):
             logits = model(inputs)
             if mixup_alpha > 0 or cutmix_alpha > 0:
-                loss = lam * criterion(logits, targets_a) + (1 - lam) * criterion(logits, targets_b)
+                base_loss_tensor = lam * criterion(logits, targets_a) + (1 - lam) * criterion(logits, targets_b)
             else:
-                loss = criterion(logits, targets)
+                base_loss_tensor = criterion(logits, targets)
             
-            # Scale loss for gradient accumulation
-            loss = loss / grad_accumulation_steps
+            # Store base loss for metrics (without regularization) BEFORE scaling
+            base_loss = base_loss_tensor.item()
             
-            # Store base loss for metrics (without regularization)
-            base_loss = loss.item() * grad_accumulation_steps
-
-            # Add L1 and L2 regularization to loss for backprop only
+            # Compute regularization BEFORE loss scaling
+            reg_loss = 0.0
             if l1_lambda > 0 or l2_lambda > 0:
                 l1_norm = sum(p.abs().sum() for p in model.parameters())
                 l2_norm = sum(p.pow(2).sum() for p in model.parameters())
-                loss = loss + (l1_lambda * l1_norm + l2_lambda * l2_norm) / grad_accumulation_steps
+                reg_loss = (l1_lambda * l1_norm + l2_lambda * l2_norm)
+            
+            # Combine and scale for gradient accumulation
+            total_loss = base_loss_tensor + reg_loss
+            loss = total_loss / grad_accumulation_steps
 
         # Backward pass with gradient scaling
         scaler.scale(loss).backward()
@@ -259,11 +261,11 @@ def validate_one_epoch(model, val_loader, criterion, device):
 
     # Calculate epoch metrics
     epoch_loss = running_loss / len(val_loader.dataset)
-    epoch_accuracy = f1_score(
+    epoch_f1 = f1_score(
         np.concatenate(all_targets), np.concatenate(all_predictions), average="weighted"
     )
 
-    return epoch_loss, epoch_accuracy
+    return epoch_loss, epoch_f1
 
 
 def fit(
@@ -411,12 +413,16 @@ def fit(
 
     # Restore best model weights if early stopping was used
     if restore_best_weights and patience > 0:
-        model.load_state_dict(
-            torch.load("models/" + experiment_name + "_best.pt", weights_only=True)
-        )
-        print(
-            f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
-        )
+        best_model_path = "models/" + experiment_name + "_best.pt"
+        if os.path.exists(best_model_path):
+            model.load_state_dict(
+                torch.load(best_model_path, weights_only=True)
+            )
+            print(
+                f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
+            )
+        else:
+            print(f"Warning: Best model file not found at {best_model_path}. Using final model.")
 
     # If EMA was used, ensure returned model carries EMA weights
     if use_ema and ema_model is not None:

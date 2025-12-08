@@ -91,10 +91,33 @@ def log_metrics_to_tensorboard(
             if param.grad is not None:
                 # Check if the gradient tensor is not empty before adding a histogram
                 if param.grad.numel() > 0:
-                    if param.grad is not None and torch.isfinite(param.grad).all():
+                    if not torch.isfinite(param.grad).all():
+                        print(f"Warning: Non-finite gradients detected in {name} at epoch {epoch}")
+                    else:
                         writer.add_histogram(
                             f"{name}/gradients", param.grad.data, epoch
                         )
+
+
+def log_metrics_to_tensorboard(writer, metrics, step, tag='train', model=None):
+    """
+    Log metrics to TensorBoard. Optionally log model gradients if model is provided.
+    """
+    for key, value in metrics.items():
+        writer.add_scalar(f'{tag}/{key}', value, step)
+    
+    # Log model gradients if model is provided
+    if model is not None:
+        try:
+            total_norm = 0.0
+            for param in model.parameters():
+                if param.grad is not None and torch.isfinite(param.grad).all():
+                    total_norm += param.grad.data.norm(2).item() ** 2
+            if total_norm > 0:
+                total_norm = total_norm ** 0.5
+                writer.add_scalar(f'{tag}/grad_norm', total_norm, step)
+        except Exception as e:
+            print(f"Warning: Could not log gradients: {e}")
 
 
 def encode(secret_value, pin):

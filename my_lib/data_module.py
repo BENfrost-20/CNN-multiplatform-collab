@@ -103,11 +103,13 @@ class MacenkoNormalizer:
             
             # Find robust extremes (angle-based)
             angles = np.arctan2(proj[:, 1], proj[:, 0])
-            min_angle_idx = np.percentile(angles, 1)
-            max_angle_idx = np.percentile(angles, 99)
+            angle_sorted_indices = np.argsort(angles)
             
-            min_vec = OD_tissue[np.argmin(np.abs(angles - min_angle_idx))]
-            max_vec = OD_tissue[np.argmin(np.abs(angles - max_angle_idx))]
+            # Get pixels at 1st and 99th percentile by index
+            min_idx_pos = int(len(angles) * 0.01)
+            max_idx_pos = int(len(angles) * 0.99)
+            min_vec = OD_tissue[angle_sorted_indices[min_idx_pos]]
+            max_vec = OD_tissue[angle_sorted_indices[max_idx_pos]]
             
             # Normalize stain vectors
             stain_matrix = np.array([min_vec, max_vec])
@@ -275,10 +277,13 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
         and not f.lower().startswith("mask")
     ]
 
+    skipped_count = 0
     for filename in files:
         filepath = os.path.join(input_dir, filename)
         img = cv2.imread(filepath)
         if img is None:
+            print(f"Warning: Could not read image {filepath}, skipping.")
+            skipped_count += 1
             continue
 
         h, w = img.shape[:2]
@@ -373,6 +378,8 @@ def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_spl
             )
 
     print(f"Done! All results in '{output_root}'")
+    if skipped_count > 0:
+        print(f"Note: {skipped_count} images were skipped due to read errors.")
 
 
 def make_split(train_ds, val_pct):
@@ -504,8 +511,13 @@ class FilteredImageDataset(Dataset):
         self.blob_filenames = blob_filenames or set()
         self.skip_crop_borders = skip_crop_borders
 
-        # Load labels
-        labels_df = pd.read_csv(labels_csv)
+        # Load labels with error handling for missing or corrupt CSV files
+        try:
+            labels_df = pd.read_csv(labels_csv)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Labels CSV not found: {labels_csv}")
+        except pd.errors.ParserError as e:
+            raise ValueError(f"Failed to parse labels CSV {labels_csv}: {e}")
 
         # Create label encoding
         unique_labels = sorted(labels_df["label"].unique())
@@ -787,17 +799,26 @@ class CaccolaOverlay:
         y2_cac = y1_cac + (y2_img - y1_img)
 
         if x2_img > x1_img and y2_img > y1_img:
-            # Extract regions
-            roi = img_result[y1_img:y2_img, x1_img:x2_img]
-            caccola_region = caccola_rotated[y1_cac:y2_cac, x1_cac:x2_cac]
+            # Validate indices are within bounds
+            try:
+                # Extract regions with additional bounds validation
+                roi = img_result[y1_img:y2_img, x1_img:x2_img]
+                caccola_region = caccola_rotated[y1_cac:y2_cac, x1_cac:x2_cac]
+                
+                # Check that shapes match for blending
+                if roi.shape[:2] != caccola_region.shape[:2]:
+                    return img_result  # Silently skip if shapes don't match
 
-            # Alpha blending
-            if caccola_region.shape[2] == 4:
-                alpha = caccola_region[:, :, 3:4] / 255.0
-                rgb = caccola_region[:, :, :3]
+                # Alpha blending
+                if caccola_region.shape[2] == 4:
+                    alpha = caccola_region[:, :, 3:4] / 255.0
+                    rgb = caccola_region[:, :, :3]
 
-                blended = (1 - alpha) * roi + alpha * rgb
-                img_result[y1_img:y2_img, x1_img:x2_img] = blended.astype(np.uint8)
+                    blended = (1 - alpha) * roi + alpha * rgb
+                    img_result[y1_img:y2_img, x1_img:x2_img] = blended.astype(np.uint8)
+            except (IndexError, ValueError) as e:
+                # If any indexing error occurs, silently skip the augmentation
+                pass
 
         return img_result
 

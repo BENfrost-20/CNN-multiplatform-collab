@@ -358,26 +358,26 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
     
     # Determine the feature extraction layer based on model structure
     target_layer = None
-    if hasattr(model, 'backbone'):
-        backbone = model.backbone
-        # ResNet18 backbone has attributes like layer4
-        if hasattr(backbone, 'layer4'):
-            # Get the last block of the last layer
-            target_layer = backbone.layer4[-1].conv2
-        # EfficientNet from MONAI has a different structure
-        elif hasattr(backbone, '_conv_head'):
-            # MONAI EfficientNet uses _conv_head as the final conv layer
-            target_layer = backbone._conv_head
-        elif hasattr(backbone, 'features'):
-            # Generic fallback for models with features attribute
-            target_layer = backbone.features[-1]
+    try:
+        if hasattr(model, 'backbone'):
+            backbone = model.backbone
+            # ResNet18 backbone has attributes like layer4
+            if hasattr(backbone, 'layer4'):
+                # Get the last block of the last layer
+                target_layer = backbone.layer4[-1].conv2
+            # EfficientNet from MONAI has a different structure
+            elif hasattr(backbone, '_conv_head'):
+                # MONAI EfficientNet uses _conv_head as the final conv layer
+                target_layer = backbone._conv_head
+            elif hasattr(backbone, 'features'):
+                # Generic fallback for models with features attribute
+                target_layer = backbone.features[-1]
+    except (AttributeError, IndexError) as e:
+        print(f"Warning: Could not access target layer attributes: {e}. Skipping CAM visualization.")
+        return
     
     if target_layer is None:
-        print("Error: Could not identify feature extraction layer in model")
-        print(f"Model structure: {type(model)}")
-        if hasattr(model, 'backbone'):
-            print(f"Backbone type: {type(model.backbone)}")
-            print(f"Backbone attributes: {[attr for attr in dir(model.backbone) if not attr.startswith('_')][:20]}")
+        print(f"Warning: Could not identify feature extraction layer in model {type(model).__name__}. Skipping CAM visualization.")
         return
     
     # Storage for activations captured from hook

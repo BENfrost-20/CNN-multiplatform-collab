@@ -116,6 +116,15 @@ def preprocess_crop_borders(
         print(f"Output: {output_dir}")
         os.makedirs(output_dir, exist_ok=True)
     
+    # Validate output directory is writable before processing all images
+    try:
+        test_file = os.path.join(output_dir, ".write_test")
+        with open(test_file, 'w') as f:
+            f.write("")
+        os.remove(test_file)
+    except (IOError, OSError) as e:
+        raise IOError(f"Output directory {output_dir} is not writable: {e}")
+    
     # Get list of images to process
     image_files = [f for f in os.listdir(data_dir) 
                    if f.lower().endswith(('.jpg', '.png', '.jpeg'))]
