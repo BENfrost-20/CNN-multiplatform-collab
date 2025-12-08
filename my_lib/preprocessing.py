@@ -185,6 +185,7 @@ def run_full_preprocessing(
     stain_normalization: str = 'macenko',
     crop_borders: bool = True,
     classification_json: str = None,
+    process_test: bool = True,
 ):
     """
     Run complete preprocessing pipeline: crop borders + stain normalization.
@@ -193,6 +194,7 @@ def run_full_preprocessing(
     1. Crop black borders from all images -> data_preprocessed/cropped/
     2. Apply stain normalization -> data_preprocessed/normalized/
     3. Create train_data/ directory pointing to final processed images
+    4. (Optional) Process test_data/ with same transformations
     
     Args:
         data_dir: Original data directory (default: "data")
@@ -200,12 +202,13 @@ def run_full_preprocessing(
         stain_normalization: 'macenko', 'reinhard', or None
         crop_borders: Whether to crop black borders first
         classification_json: Optional JSON for filtering
+        process_test: Whether to also process test_data (default: True)
     """
     import shutil
     
     train_data_path = os.path.join(data_dir, "train_data")
     
-    # Step 1: Crop borders
+    # Step 1: Crop borders (train)
     if crop_borders:
         cropped_dir = os.path.join(output_base_dir, "cropped")
         preprocess_crop_borders(train_data_path, cropped_dir, inplace=False)
@@ -213,7 +216,7 @@ def run_full_preprocessing(
     else:
         source_dir = train_data_path
     
-    # Step 2: Stain normalization
+    # Step 2: Stain normalization (train)
     if stain_normalization:
         normalized_dir = os.path.join(output_base_dir, "normalized")
         preprocess_stain_normalization(source_dir, normalized_dir, method=stain_normalization)
@@ -245,9 +248,52 @@ def run_full_preprocessing(
         shutil.copy2(labels_src, labels_dst)
         print(f"✓ Copied train_labels.csv to {output_base_dir}")
     
+    # Step 4: Process test data (if requested and exists)
+    if process_test:
+        test_data_path = os.path.join(data_dir, "test_data")
+        if os.path.exists(test_data_path) and os.path.isdir(test_data_path):
+            print(f"\n{'='*60}")
+            print(f"PREPROCESSING TEST DATA")
+            print(f"{'='*60}")
+            
+            # Step 4a: Crop borders (test)
+            if crop_borders:
+                test_cropped_dir = os.path.join(output_base_dir, "test_cropped")
+                preprocess_crop_borders(test_data_path, test_cropped_dir, inplace=False)
+                test_source_dir = test_cropped_dir
+            else:
+                test_source_dir = test_data_path
+            
+            # Step 4b: Stain normalization (test)
+            if stain_normalization:
+                test_normalized_dir = os.path.join(output_base_dir, "test_normalized")
+                preprocess_stain_normalization(test_source_dir, test_normalized_dir, method=stain_normalization)
+                test_final_dir = test_normalized_dir
+            else:
+                test_final_dir = test_source_dir
+            
+            # Step 4c: Create test_data symlink/copy to final directory
+            test_data_link = os.path.join(output_base_dir, "test_data")
+            if os.path.exists(test_data_link):
+                if os.path.islink(test_data_link):
+                    os.unlink(test_data_link)
+                elif os.path.isdir(test_data_link):
+                    shutil.rmtree(test_data_link)
+            
+            # Create symlink (or copy if symlink fails)
+            try:
+                os.symlink(os.path.abspath(test_final_dir), test_data_link, target_is_directory=True)
+                print(f"\n✓ Created symlink: {test_data_link} -> {test_final_dir}")
+            except (OSError, NotImplementedError):
+                # Symlink not supported, copy instead
+                shutil.copytree(test_final_dir, test_data_link)
+                print(f"\n✓ Copied preprocessed test images to: {test_data_link}")
+    
     print(f"\n{'='*60}")
     print(f"PREPROCESSING COMPLETE")
     print(f"{'='*60}")
-    print(f"Final preprocessed data: {train_data_link}")
+    print(f"Final preprocessed train data: {train_data_link}")
+    if process_test and os.path.exists(os.path.join(data_dir, "test_data")):
+        print(f"Final preprocessed test data:  {os.path.join(output_base_dir, 'test_data')}")
     print(f"\nDataloader will automatically use: {output_base_dir}")
     print(f"{'='*60}\n")
