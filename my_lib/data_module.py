@@ -835,42 +835,44 @@ def get_train_transforms(
         std = [0.229, 0.224, 0.225]  # ImageNet defaults
 
     transforms_list = [
-        # Use RandomResizedCrop to add scale/translation diversity while keeping output size
-        A.RandomResizedCrop(
-            height=img_size,
-            width=img_size,
-            scale=(0.85, 1.0),
-            ratio=(0.9, 1.1),
-            interpolation=cv2.INTER_LINEAR,
-        ),
+        # Add spatial jitter via resize+random crop to avoid RandomResizedCrop size schema issues
+        A.Resize(height=img_size + 32, width=img_size + 32, interpolation=cv2.INTER_LINEAR),
+        A.RandomCrop(height=img_size, width=img_size),
     ]
     
     # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
     if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
-    
-        transforms_list.extend([
-            # ========== AUGMENTATION SET (balanced for histo) ==========
-            # Geometric invariance
-            A.HorizontalFlip(p=0.5),
-            A.VerticalFlip(p=0.5),
-            A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=20, p=0.4),
 
-            # Color/intensity
-            A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.4),
-            A.HueSaturationValue(hue_shift_limit=8, sat_shift_limit=12, val_shift_limit=8, p=0.3),
+    transforms_list.extend([
+        # ========== AUGMENTATION SET (balanced for histo) ==========
+        # Geometric invariance
+        A.HorizontalFlip(p=0.5),
+        A.VerticalFlip(p=0.5),
+        A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=20, p=0.4),
 
-            # Texture/blur + occlusion
-            A.GaussianBlur(blur_limit=(3, 5), p=0.2),
-            A.CoarseDropout(max_holes=1, max_height=int(0.15 * img_size), max_width=int(0.15 * img_size),
-                    min_holes=1, min_height=int(0.05 * img_size), min_width=int(0.05 * img_size), p=0.3),
-            A.GaussNoise(p=0.2),
+        # Color/intensity
+        A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.4),
+        A.HueSaturationValue(hue_shift_limit=8, sat_shift_limit=12, val_shift_limit=8, p=0.3),
 
-            # ========================================
-            # Normalize and convert to tensor
-            A.Normalize(mean=mean, std=std),
-            ToTensorV2(),
-        ])
+        # Texture/blur + occlusion
+        A.GaussianBlur(blur_limit=(3, 5), p=0.2),
+        A.CoarseDropout(
+            max_holes=1,
+            max_height=int(0.15 * img_size),
+            max_width=int(0.15 * img_size),
+            min_holes=1,
+            min_height=int(0.05 * img_size),
+            min_width=int(0.05 * img_size),
+            p=0.3,
+        ),
+        A.GaussNoise(p=0.2),
+
+        # ========================================
+        # Normalize and convert to tensor
+        A.Normalize(mean=mean, std=std),
+        ToTensorV2(),
+    ])
     
     return A.Compose(transforms_list)
 
