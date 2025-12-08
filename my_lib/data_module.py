@@ -999,26 +999,44 @@ def ensure_kaggle_preprocessed_dataset(
     output_base_dir = os.path.join(output_root, slug)
     os.makedirs(output_base_dir, exist_ok=True)
 
-    # Run preprocessing once; subsequent calls reuse the folder
-    run_full_preprocessing(
-        data_dir=data_dir,
-        output_base_dir=output_base_dir,
-        stain_normalization=stain_normalization,
-        crop_borders=crop_borders,
-        classification_json=classification_json,
-    )
-
     train_data_src = os.path.join(output_base_dir, "train_data")
     labels_src = os.path.join(output_base_dir, "train_labels.csv")
+
+    preprocessed_ready = (
+        os.path.exists(train_data_src)
+        and os.path.exists(labels_src)
+        and len(os.listdir(train_data_src)) > 0
+    )
+
+    if preprocessed_ready:
+        print(f"[DataModule] ✓ Reusing preprocessed data at {output_base_dir}")
+    else:
+        run_full_preprocessing(
+            data_dir=data_dir,
+            output_base_dir=output_base_dir,
+            stain_normalization=stain_normalization,
+            crop_borders=crop_borders,
+            classification_json=classification_json,
+        )
+
     if not os.path.exists(train_data_src) or not os.path.exists(labels_src):
         raise FileNotFoundError("Preprocessing output missing train_data or train_labels.csv")
 
     # Create Kaggle package folder with real files (avoid symlinks)
     package_dir = os.path.join(output_base_dir, "kaggle_package")
     train_data_dst = os.path.join(package_dir, "train_data")
-    os.makedirs(package_dir, exist_ok=True)
-    _safe_copytree(train_data_src, train_data_dst)
-    shutil.copy2(labels_src, os.path.join(package_dir, "train_labels.csv"))
+    package_ready = (
+        os.path.exists(train_data_dst)
+        and os.path.exists(os.path.join(package_dir, "train_labels.csv"))
+        and len(os.listdir(train_data_dst)) > 0
+    )
+
+    if package_ready:
+        print(f"[DataModule] ✓ Reusing existing Kaggle package at {package_dir}")
+    else:
+        os.makedirs(package_dir, exist_ok=True)
+        _safe_copytree(train_data_src, train_data_dst)
+        shutil.copy2(labels_src, os.path.join(package_dir, "train_labels.csv"))
 
     metadata = {
         "title": title,
