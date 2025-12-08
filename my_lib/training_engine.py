@@ -549,23 +549,6 @@ def run_experiment(
         model.save_checkpoint(f"models/{experiment_name}_best_overall.pth")
         print(f"Best overall model saved to: models/{experiment_name}_best_overall.pth")
 
-        # Save test logits if model qualifies for top-20
-        test_dir = os.path.join(data_dir, "test_data")
-        if os.path.exists(test_dir):
-            _save_top20_test_logits(
-                model=model,
-                test_dir=test_dir,
-                experiment_name=f"{experiment_name}_selfclean",
-                val_f1=best_val_f1,
-                img_size=img_size,
-                batch_size=batch_size,
-                device=device,
-                top_k=20,
-                output_folder="best_20_logits",
-            )
-        else:
-            print(f"[Warning] Test directory not found: {test_dir}. Skipping test logits generation.")
-
         print("=" * 60)
         
         # Return best model and its history for compatibility with notebooks
@@ -617,23 +600,6 @@ def run_experiment(
         },
     )
     print(f"TensorBoard logs: runs/{experiment_name}")
-
-    # Save test logits if model qualifies for top-20
-    test_dir = os.path.join(data_dir, "test_data")
-    if os.path.exists(test_dir):
-        _save_top20_test_logits(
-            model=model,
-            test_dir=test_dir,
-            experiment_name=experiment_name,
-            val_f1=best_val_f1,
-            img_size=img_size,
-            batch_size=batch_size,
-            device=device,
-            top_k=20,
-            output_folder="best_20_logits",
-        )
-    else:
-        print(f"[Warning] Test directory not found: {test_dir}. Skipping test logits generation.")
 
     # =========================================================================
     # 6. Log to CSV
