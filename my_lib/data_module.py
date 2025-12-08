@@ -3,6 +3,7 @@ import math
 import os
 import random
 import shutil
+from datetime import datetime
 
 import albumentations as A
 import cv2
@@ -918,6 +919,152 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
 # =============================================================================
 # Normalization function
 # =============================================================================
+
+
+# =============================================================================
+# Kaggle dataset utilities
+# =============================================================================
+
+
+def build_preprocessed_dataset_slug(
+    stain_normalization: str = None,
+    img_size: int = 384,
+    exclude_shreks: bool = True,
+    crop_borders: bool = True,
+    base_slug: str = "an2dl-preprocessed",
+    suffix: str = None,
+):
+    """Create a deterministic slug for Kaggle datasets based on preprocessing choices."""
+    norm_tag = (stain_normalization or "raw").lower().replace(" ", "-")
+    shrek_tag = "noshr" if exclude_shreks else "allimg"
+    crop_tag = "crop" if crop_borders else "nocrop"
+    slug_parts = [base_slug, norm_tag, f"img{img_size}", shrek_tag, crop_tag]
+    if suffix:
+        slug_parts.append(suffix)
+    return "-".join(slug_parts)
+
+
+def _safe_copytree(src: str, dst: str):
+    """Copy directory, replacing destination if it exists."""
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+
+
+def ensure_kaggle_preprocessed_dataset(
+    data_dir: str = "data",
+    output_root: str = "preprocessed_datasets",
+    stain_normalization: str = "macenko",
+    img_size: int = 384,
+    exclude_shreks: bool = True,
+    crop_borders: bool = True,
+    classification_json: str = "manual_fix_classification_report.json",
+    kaggle_username: str = None,
+    dataset_slug: str = None,
+    dataset_title: str = None,
+    description: str = None,
+):
+    """
+    Preprocess data and publish/reuse a private Kaggle dataset for faster training.
+
+    - Builds a slug from preprocessing choices so runs can be reused.
+    - Runs the offline preprocessing pipeline once (crop + stain normalization).
+    - Packages the data into a Kaggle dataset (creates or versions it).
+
+    Returns a dict with dataset reference and local paths.
+    """
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise ImportError("Install kaggle (`pip install kaggle`) to publish datasets") from exc
+
+    from my_lib.preprocessing import run_full_preprocessing
+
+    kaggle_username = kaggle_username or os.environ.get("KAGGLE_USERNAME")
+    if not kaggle_username:
+        raise ValueError("KAGGLE_USERNAME is required to push datasets")
+
+    slug = dataset_slug or build_preprocessed_dataset_slug(
+        stain_normalization=stain_normalization,
+        img_size=img_size,
+        exclude_shreks=exclude_shreks,
+        crop_borders=crop_borders,
+    )
+    title = dataset_title or f"AN2DL preprocessed {stain_normalization or 'raw'} img{img_size}"
+    desc = description or (
+        "Preprocessed AN2DL train_data with border cropping and optional stain normalization. "
+        "Generated automatically for faster training reuse."
+    )
+
+    output_base_dir = os.path.join(output_root, slug)
+    os.makedirs(output_base_dir, exist_ok=True)
+
+    # Run preprocessing once; subsequent calls reuse the folder
+    run_full_preprocessing(
+        data_dir=data_dir,
+        output_base_dir=output_base_dir,
+        stain_normalization=stain_normalization,
+        crop_borders=crop_borders,
+        classification_json=classification_json,
+    )
+
+    train_data_src = os.path.join(output_base_dir, "train_data")
+    labels_src = os.path.join(output_base_dir, "train_labels.csv")
+    if not os.path.exists(train_data_src) or not os.path.exists(labels_src):
+        raise FileNotFoundError("Preprocessing output missing train_data or train_labels.csv")
+
+    # Create Kaggle package folder with real files (avoid symlinks)
+    package_dir = os.path.join(output_base_dir, "kaggle_package")
+    train_data_dst = os.path.join(package_dir, "train_data")
+    os.makedirs(package_dir, exist_ok=True)
+    _safe_copytree(train_data_src, train_data_dst)
+    shutil.copy2(labels_src, os.path.join(package_dir, "train_labels.csv"))
+
+    metadata = {
+        "title": title,
+        "id": f"{kaggle_username}/{slug}",
+        "licenses": [{"name": "CC0-1.0"}],
+        "subtitle": f"Stain: {stain_normalization or 'raw'} | img: {img_size} | crop: {crop_borders}",
+        "description": desc,
+    }
+    with open(os.path.join(package_dir, "dataset-metadata.json"), "w") as f:
+        json.dump(metadata, f, indent=2)
+
+    api = KaggleApi()
+    api.authenticate()
+    dataset_ref = metadata["id"]
+
+    # Create or version dataset
+    exists = False
+    try:
+        api.dataset_view(dataset_ref)
+        exists = True
+    except Exception:
+        exists = False
+
+    if exists:
+        api.dataset_create_version(
+            folder=package_dir,
+            version_notes=f"Auto-update {datetime.utcnow().isoformat()}",
+            convert_to_csv=False,
+            dir_mode="zip",
+        )
+        print(f"[DataModule] Updated Kaggle dataset version: {dataset_ref}")
+    else:
+        api.dataset_create_new(
+            folder=package_dir,
+            public=False,
+            convert_to_csv=False,
+            dir_mode="zip",
+        )
+        print(f"[DataModule] Created Kaggle dataset: {dataset_ref}")
+
+    return {
+        "dataset_ref": dataset_ref,
+        "local_preprocessed_dir": output_base_dir,
+        "package_dir": package_dir,
+        "slug": slug,
+    }
 
 
 def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_shreks):
