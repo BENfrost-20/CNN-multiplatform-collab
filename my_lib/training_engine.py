@@ -35,6 +35,44 @@ def _mixup_batch(inputs, targets, alpha):
     return mixed_inputs, targets_a, targets_b, lam
 
 
+def _cutmix_batch(inputs, targets, alpha):
+    """Apply CutMix augmentation to a batch.
+    
+    Returns mixed inputs and paired targets (y_a, y_b, lam) similar to MixUp.
+    """
+    if alpha <= 0:
+        return inputs, targets, targets, 1.0
+    
+    lam = np.random.beta(alpha, alpha)
+    batch_size = inputs.size(0)
+    index = torch.randperm(batch_size, device=inputs.device)
+    
+    # Generate random box
+    _, _, H, W = inputs.size()
+    cut_rat = np.sqrt(1.0 - lam)
+    cut_w = int(W * cut_rat)
+    cut_h = int(H * cut_rat)
+    
+    # Uniform random center
+    cx = np.random.randint(W)
+    cy = np.random.randint(H)
+    
+    bbx1 = np.clip(cx - cut_w // 2, 0, W)
+    bby1 = np.clip(cy - cut_h // 2, 0, H)
+    bbx2 = np.clip(cx + cut_w // 2, 0, W)
+    bby2 = np.clip(cy + cut_h // 2, 0, H)
+    
+    # Apply cutmix
+    mixed_inputs = inputs.clone()
+    mixed_inputs[:, :, bby1:bby2, bbx1:bbx2] = inputs[index, :, bby1:bby2, bbx1:bbx2]
+    
+    # Adjust lambda to exactly match pixel ratio
+    lam = 1 - ((bbx2 - bbx1) * (bby2 - bby1) / (W * H))
+    
+    targets_a, targets_b = targets, targets[index]
+    return mixed_inputs, targets_a, targets_b, lam
+
+
 def train_one_epoch(
     model,
     train_loader,
@@ -45,9 +83,11 @@ def train_one_epoch(
     l1_lambda=0,
     l2_lambda=0,
     mixup_alpha=0.0,
+    cutmix_alpha=0.0,
     grad_clip=None,
     ema_model=None,
     ema_decay=0.999,
+    grad_accumulation_steps=1,
 ):
     """
     Perform one complete training epoch through the entire training dataset.
@@ -77,41 +117,58 @@ def train_one_epoch(
         inputs, targets = inputs.to(device), targets.to(device)
         original_targets = targets  # keep for metrics
 
-        # MixUp augmentation (applied only if alpha > 0)
-        inputs, targets_a, targets_b, lam = _mixup_batch(inputs, targets, mixup_alpha)
+        # Apply MixUp or CutMix randomly (if enabled)
+        if mixup_alpha > 0 and cutmix_alpha > 0:
+            # Randomly choose between mixup and cutmix
+            if np.random.rand() > 0.5:
+                inputs, targets_a, targets_b, lam = _mixup_batch(inputs, targets, mixup_alpha)
+            else:
+                inputs, targets_a, targets_b, lam = _cutmix_batch(inputs, targets, cutmix_alpha)
+        elif mixup_alpha > 0:
+            inputs, targets_a, targets_b, lam = _mixup_batch(inputs, targets, mixup_alpha)
+        elif cutmix_alpha > 0:
+            inputs, targets_a, targets_b, lam = _cutmix_batch(inputs, targets, cutmix_alpha)
+        else:
+            targets_a, targets_b, lam = targets, targets, 1.0
 
-        # Clear gradients from previous step
-        optimizer.zero_grad(set_to_none=True)
+        # Clear gradients from previous step (only at start of accumulation)
+        if batch_idx % grad_accumulation_steps == 0:
+            optimizer.zero_grad(set_to_none=True)
 
         # Forward pass with mixed precision (if CUDA available)
         with torch.amp.autocast(
             device_type=device.type, enabled=(device.type == "cuda")
         ):
             logits = model(inputs)
-            if mixup_alpha > 0:
+            if mixup_alpha > 0 or cutmix_alpha > 0:
                 loss = lam * criterion(logits, targets_a) + (1 - lam) * criterion(logits, targets_b)
             else:
                 loss = criterion(logits, targets)
             
+            # Scale loss for gradient accumulation
+            loss = loss / grad_accumulation_steps
+            
             # Store base loss for metrics (without regularization)
-            base_loss = loss.item()
+            base_loss = loss.item() * grad_accumulation_steps
 
             # Add L1 and L2 regularization to loss for backprop only
             if l1_lambda > 0 or l2_lambda > 0:
                 l1_norm = sum(p.abs().sum() for p in model.parameters())
                 l2_norm = sum(p.pow(2).sum() for p in model.parameters())
-                loss = loss + l1_lambda * l1_norm + l2_lambda * l2_norm
+                loss = loss + (l1_lambda * l1_norm + l2_lambda * l2_norm) / grad_accumulation_steps
 
         # Backward pass with gradient scaling
         scaler.scale(loss).backward()
 
-        # Optional gradient clipping (unscaled to avoid amp issues)
-        if grad_clip is not None:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        # Only step optimizer after accumulating gradients
+        if (batch_idx + 1) % grad_accumulation_steps == 0 or (batch_idx + 1) == len(train_loader):
+            # Optional gradient clipping (unscaled to avoid amp issues)
+            if grad_clip is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
 
-        scaler.step(optimizer)
-        scaler.update()
+            scaler.step(optimizer)
+            scaler.update()
 
         # EMA update (keeps a shadow model for smoother eval)
         if ema_model is not None:
@@ -207,9 +264,11 @@ def fit(
     experiment_name="",
     scheduler=None,
     mixup_alpha=0.0,
+    cutmix_alpha=0.0,
     grad_clip=None,
     use_ema=False,
     ema_decay=0.999,
+    grad_accumulation_steps=1,
 ):
     """
     Train the neural network model on the training data and validate on the validation data.
@@ -267,9 +326,11 @@ def fit(
             l1_lambda,
             l2_lambda,
             mixup_alpha,
+            cutmix_alpha,
             grad_clip,
             ema_model,
             ema_decay,
+            grad_accumulation_steps,
         )
 
         # Evaluate model on validation data without updating weights
@@ -577,22 +638,46 @@ def run_experiment(
     )
     scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
 
-    # LR scheduler: linear warmup then cosine decay
-    cosine_epochs = max(1, epochs - warmup_epochs)
-    if warmup_epochs > 0:
-        warmup_sched = torch.optim.lr_scheduler.LinearLR(
-            optimizer, start_factor=1e-3, total_iters=warmup_epochs
-        )
-        cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=cosine_epochs, eta_min=0.0
-        )
-        scheduler = torch.optim.lr_scheduler.SequentialLR(
-            optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
-        )
+    # LR scheduler: support for cosine restart or standard cosine
+    scheduler_type = hyperparams.get("scheduler", "cosine")
+    
+    if scheduler_type == "cosine_restart":
+        # Cosine Annealing with Warm Restarts
+        T_0 = hyperparams.get("scheduler_t0", 10)
+        T_mult = hyperparams.get("scheduler_t_mult", 2)
+        eta_min = hyperparams.get("scheduler_eta_min", 1e-6)
+        
+        if warmup_epochs > 0:
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer, start_factor=1e-3, total_iters=warmup_epochs
+            )
+            cosine_restart_sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                optimizer, T_0=T_0, T_mult=T_mult, eta_min=eta_min
+            )
+            scheduler = torch.optim.lr_scheduler.SequentialLR(
+                optimizer, schedulers=[warmup_sched, cosine_restart_sched], milestones=[warmup_epochs]
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                optimizer, T_0=T_0, T_mult=T_mult, eta_min=eta_min
+            )
     else:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=cosine_epochs, eta_min=0.0
-        )
+        # Standard cosine annealing
+        cosine_epochs = max(1, epochs - warmup_epochs)
+        if warmup_epochs > 0:
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer, start_factor=1e-3, total_iters=warmup_epochs
+            )
+            cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=cosine_epochs, eta_min=0.0
+            )
+            scheduler = torch.optim.lr_scheduler.SequentialLR(
+                optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=cosine_epochs, eta_min=0.0
+            )
 
     # TensorBoard writer
     use_tensorboard = hyperparams.get("use_tensorboard", True) and TENSORBOARD_AVAILABLE
@@ -683,9 +768,11 @@ def run_experiment(
             experiment_name=experiment_name,
             scheduler=scheduler,
             mixup_alpha=mixup_alpha,
+            cutmix_alpha=hyperparams.get("cutmix_alpha", 0.0),
             grad_clip=grad_clip,
             use_ema=use_ema,
             ema_decay=ema_decay,
+            grad_accumulation_steps=hyperparams.get("grad_accumulation_steps", 1),
         )
     # =========================================================================
     # 5. Final Summary
