@@ -18,6 +18,28 @@ from my_lib.model import ResNet18, EfficientNetBN
 from my_lib.utils import log_metrics_to_tensorboard
 
 
+def _compute_class_weights(train_loader, device):
+    """Compute class-balanced weights from the training subset."""
+    from collections import Counter
+
+    subset = train_loader.dataset
+    underlying_dataset = subset.dataset
+    train_indices = subset.indices
+
+    if hasattr(underlying_dataset, "targets"):
+        train_targets = [underlying_dataset.targets[i] for i in train_indices]
+    elif hasattr(underlying_dataset, "labels"):
+        train_targets = [underlying_dataset.labels[i] for i in train_indices]
+    else:
+        raise AttributeError("Dataset must have 'targets' or 'labels' attribute")
+
+    class_counts = Counter(train_targets)
+    num_classes = len(class_counts)
+    total_samples = sum(class_counts.values())
+    weights = [total_samples / (num_classes * class_counts[i]) for i in range(num_classes)]
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
 def _mixup_batch(inputs, targets, alpha):
     """Apply MixUp augmentation to a batch.
 
@@ -299,6 +321,9 @@ def fit(
     # Initialize metrics tracking
     training_history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
 
+    # Ensure model directory exists before any save
+    os.makedirs("models", exist_ok=True)
+
     # Configure early stopping if patience is set
     if patience > 0:
         patience_counter = 0
@@ -404,6 +429,279 @@ def fit(
     return model, training_history
 
 
+def train_two_phase(hyperparams_dict, model_params_dict):
+    """
+    Two-phase fine-tuning: (1) train head, (2) full fine-tuning.
+    """
+    import copy
+    # --- 1. Data ---
+    default_hyperparams = {
+        "experiment_name": "resnet18_baseline",
+        "data_dir": "data",
+        "classification_json": "manual_fix_classification_report.json",
+        "img_size": 352,
+        "batch_size": 24,
+        "val_split": 0.2,
+        "caccola_prob": 0.2,
+        "epochs": 60,
+        "warmup_epochs": 5,
+        "lr": 3e-4,
+        "weight_decay": 2e-4,
+        "l1_lambda": 0.0,
+        "l2_lambda": 0.0,
+        "patience": 10,
+        "evaluation_metric": "val_f1",
+        "seed": 42,
+        "verbose": 1,
+        "stain_normalization": None,
+        "local": True,
+        "label_smoothing": 0.02,
+        "mixup_alpha": 0.0,
+        "cutmix_alpha": 0.0,
+        "grad_clip": 1.0,
+        "use_ema": False,
+        "ema_decay": 0.999,
+        "use_weighted_sampler": False,
+        "persist_preprocessed": False,
+        "grad_accumulation_steps": 1,
+        # Scheduler controls
+        "scheduler": "cosine",
+        "scheduler_t0": 10,
+        "scheduler_t_mult": 2,
+        "scheduler_eta_min": 1e-6,
+        "head_epochs": 5,  # epochs with frozen backbone (head-only training)
+    }
+    if hyperparams_dict is None:
+        hyperparams_dict = {}
+    hyperparams = {**default_hyperparams, **hyperparams_dict}
+
+    default_model_params = {
+        "model_name": "resnet18",
+        "num_classes": 4,
+        "pretrained": True,
+        "freeze_backbone": False,
+        "dropout": 0.0,
+        "model_variant": "efficientnet-b0",
+        "spatial_dims": 2,
+    }
+    if model_params_dict is None:
+        model_params_dict = {}
+    model_params = {**default_model_params, **model_params_dict}
+
+    experiment_name = hyperparams["experiment_name"]
+    data_dir = hyperparams["data_dir"]
+    classification_json = hyperparams["classification_json"]
+    img_size = hyperparams["img_size"]
+    batch_size = hyperparams["batch_size"]
+    val_split = hyperparams["val_split"]
+    caccola_prob = hyperparams["caccola_prob"]
+    seed = hyperparams["seed"]
+    stain_normalization = hyperparams["stain_normalization"]
+    local = hyperparams["local"]
+    use_weighted_sampler = hyperparams["use_weighted_sampler"]
+    lr = hyperparams["lr"]
+    weight_decay = hyperparams["weight_decay"]
+    label_smoothing = hyperparams.get("label_smoothing", 0.0)
+    warmup_epochs = hyperparams.get("warmup_epochs", 0)
+    mixup_alpha = hyperparams.get("mixup_alpha", 0.0)
+    cutmix_alpha = hyperparams.get("cutmix_alpha", 0.0)
+    grad_clip = hyperparams.get("grad_clip", None)
+    use_ema = hyperparams.get("use_ema", False)
+    ema_decay = hyperparams.get("ema_decay", 0.999)
+    grad_accumulation_steps = hyperparams.get("grad_accumulation_steps", 1)
+    scheduler_type = hyperparams.get("scheduler", "cosine")
+    scheduler_t0 = hyperparams.get("scheduler_t0", 10)
+    scheduler_t_mult = hyperparams.get("scheduler_t_mult", 2)
+    scheduler_eta_min = hyperparams.get("scheduler_eta_min", 1e-6)
+
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+
+    train_loader, val_loader, dataset_info = prepare_dataloaders(
+        data_dir=data_dir,
+        classification_json=classification_json,
+        img_size=img_size,
+        batch_size=batch_size,
+        val_split=val_split,
+        exclude_shreks=True,
+        seed=seed,
+        caccola_prob=caccola_prob,
+        stain_normalization=stain_normalization,
+        local=local,
+        use_weighted_sampler=use_weighted_sampler,
+        persist_preprocessed=hyperparams.get("persist_preprocessed", False),
+    )
+
+    # --- 2. Model ---
+    model_config = {"model_name": experiment_name, **model_params}
+    model_name = model_params.get("model_name", "resnet18").lower()
+    if model_name == "resnet18":
+        model = ResNet18(model_config)
+    elif model_name == "efficientnet":
+        model = EfficientNetBN(model_config)
+    else:
+        raise ValueError(f"Unknown model_name: {model_name}")
+    model = model.to(device)
+
+    # --- 3. Phase 1: Train head only ---
+    # Freeze backbone
+    for param in getattr(model, "backbone").parameters():
+        param.requires_grad = False
+    # Unfreeze classifier head
+    if hasattr(model.backbone, "fc"):
+        for param in model.backbone.fc.parameters():
+            param.requires_grad = True
+    elif hasattr(model.backbone, "_fc"):
+        for param in model.backbone._fc.parameters():
+            param.requires_grad = True
+
+    # Optimizer for head only
+    optimizer1 = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+    scaler1 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+    criterion1 = torch.nn.CrossEntropyLoss(
+        label_smoothing=label_smoothing,
+        weight=_compute_class_weights(train_loader, device),
+    )
+    # Early stopping
+    patience1 = 3 if hyperparams.get("patience", 5) > 3 else hyperparams.get("patience", 5)
+    epochs1 = int(hyperparams.get("head_epochs", 5))
+    epochs1 = max(1, epochs1)
+    # Train phase 1
+    print("\nPHASE 1: Training classifier head only...")
+    model1, history1 = fit(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        epochs=epochs1,
+        criterion=criterion1,
+        optimizer=optimizer1,
+        scaler=scaler1,
+        device=device,
+        patience=patience1,
+        evaluation_metric="val_f1",
+        mode="max",
+        restore_best_weights=True,
+        verbose=hyperparams.get("verbose", 1),
+        experiment_name=experiment_name+"_phase1",
+        scheduler=None,
+        mixup_alpha=mixup_alpha,
+        cutmix_alpha=cutmix_alpha,
+        grad_clip=grad_clip,
+        use_ema=use_ema,
+        ema_decay=ema_decay,
+        grad_accumulation_steps=grad_accumulation_steps,
+    )
+    # Save best state_dict from phase 1
+    best_state_dict = copy.deepcopy(model1.state_dict())
+    best_val_f1_phase1 = max(history1["val_f1"])
+
+    # --- 4. Phase 2: Full fine-tuning ---
+    # Unfreeze backbone
+    for param in getattr(model, "backbone").parameters():
+        param.requires_grad = True
+    # Optimizer for all params
+    optimizer2 = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+    scaler2 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+    criterion2 = torch.nn.CrossEntropyLoss(
+        label_smoothing=label_smoothing,
+        weight=_compute_class_weights(train_loader, device),
+    )
+
+    # Scheduler configuration
+    total_epochs = hyperparams.get("epochs", 60)
+    remaining_epochs = max(1, total_epochs - epochs1)
+
+    if scheduler_type == "cosine_restart":
+        if warmup_epochs > 0:
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer2, start_factor=1e-3, total_iters=warmup_epochs
+            )
+            cosine_restart_sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                optimizer2, T_0=scheduler_t0, T_mult=scheduler_t_mult, eta_min=scheduler_eta_min
+            )
+            scheduler2 = torch.optim.lr_scheduler.SequentialLR(
+                optimizer2, schedulers=[warmup_sched, cosine_restart_sched], milestones=[warmup_epochs]
+            )
+        else:
+            scheduler2 = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                optimizer2, T_0=scheduler_t0, T_mult=scheduler_t_mult, eta_min=scheduler_eta_min
+            )
+    else:
+        cosine_epochs = max(1, remaining_epochs - max(0, warmup_epochs))
+        if warmup_epochs > 0:
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer2, start_factor=1e-3, total_iters=warmup_epochs
+            )
+            cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer2, T_max=cosine_epochs, eta_min=scheduler_eta_min
+            )
+            scheduler2 = torch.optim.lr_scheduler.SequentialLR(
+                optimizer2, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
+            )
+        else:
+            scheduler2 = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer2, T_max=cosine_epochs, eta_min=scheduler_eta_min
+            )
+    # Load best weights from phase 1
+    model.load_state_dict(best_state_dict)
+    # Train phase 2
+    print("\nPHASE 2: Full fine-tuning...")
+    model2, history2 = fit(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        epochs=remaining_epochs,
+        criterion=criterion2,
+        optimizer=optimizer2,
+        scaler=scaler2,
+        device=device,
+        patience=hyperparams.get("patience", 10),
+        evaluation_metric="val_f1",
+        mode="max",
+        restore_best_weights=True,
+        verbose=hyperparams.get("verbose", 1),
+        experiment_name=experiment_name+"_phase2",
+        scheduler=scheduler2,
+        mixup_alpha=mixup_alpha,
+        cutmix_alpha=cutmix_alpha,
+        grad_clip=grad_clip,
+        use_ema=use_ema,
+        ema_decay=ema_decay,
+        grad_accumulation_steps=grad_accumulation_steps,
+    )
+    # Combine histories
+    history = {k: history1[k] + history2[k] for k in history1}
+    best_val_f1 = max(history["val_f1"])
+    best_epoch = history["val_f1"].index(best_val_f1) + 1
+    # Save final checkpoint
+    checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
+    model.save_checkpoint(
+        checkpoint_path,
+        extra_stats={
+            "history": history,
+            "best_val_f1": best_val_f1,
+            "best_epoch": best_epoch,
+            "idx_to_label": dataset_info["idx_to_label"],
+            "label_to_idx": dataset_info["label_to_idx"],
+        },
+    )
+    print(f"Final best model saved to: {checkpoint_path}")
+    return model, history, dataset_info
+
 def run_experiment(
     hyperparams_dict: dict = None,
     model_params_dict: dict = None,
@@ -479,6 +777,7 @@ def run_experiment(
         "use_ema": True,
         "ema_decay": 0.999,
         "use_weighted_sampler": False,
+        "persist_preprocessed": False,
     }
     if hyperparams_dict is None:
         hyperparams_dict = {}
@@ -568,6 +867,7 @@ def run_experiment(
         stain_normalization=stain_normalization,
         local=local,
         use_weighted_sampler=use_weighted_sampler,
+        persist_preprocessed=hyperparams.get("persist_preprocessed", False),
     )
 
     # =========================================================================
@@ -749,34 +1049,10 @@ def run_experiment(
         return model, history, dataset_info
     else:
         print("\n" + "=" * 60)
-        print("TRAINING")
+        print("TWO-PHASE TRAINING")
         print("=" * 60)
-        model, history = fit(
-            model=model,
-            train_loader=train_loader,
-            val_loader=val_loader,
-            epochs=epochs,
-            criterion=criterion,
-            optimizer=optimizer,
-            scaler=scaler,
-            device=device,
-            l1_lambda=l1_lambda,
-            l2_lambda=l2_lambda,
-            patience=patience,
-            evaluation_metric=evaluation_metric,
-            mode="max",
-            restore_best_weights=True,
-            writer=writer,
-            verbose=verbose,
-            experiment_name=experiment_name,
-            scheduler=scheduler,
-            mixup_alpha=mixup_alpha,
-            cutmix_alpha=hyperparams.get("cutmix_alpha", 0.0),
-            grad_clip=grad_clip,
-            use_ema=use_ema,
-            ema_decay=ema_decay,
-            grad_accumulation_steps=hyperparams.get("grad_accumulation_steps", 1),
-        )
+        # Pass merged hyperparams so user/default overrides are respected
+        model, history, dataset_info = train_two_phase(hyperparams, model_params)
     # =========================================================================
     # 5. Final Summary
     # =========================================================================
@@ -786,6 +1062,17 @@ def run_experiment(
 
     best_val_f1 = max(history["val_f1"])
     best_epoch = history["val_f1"].index(best_val_f1) + 1
+
+    # Capture preprocessing metadata so inference can mirror training
+    preproc_meta = {
+        "stain_normalization": hyperparams.get("stain_normalization"),
+        "local": dataset_info.get("local", hyperparams.get("local", False)),
+        "img_size": img_size,
+        "mean": dataset_info.get("mean"),
+        "std": dataset_info.get("std"),
+        "stain_applied_offline": dataset_info.get("stain_applied_offline", False),
+        "persist_preprocessed": hyperparams.get("persist_preprocessed", False),
+    }
     print(f"Best Val F1: {best_val_f1:.4f} (epoch {best_epoch})")
 
     # Save the model using the AbstractCNN method (includes config for loading)
@@ -798,6 +1085,7 @@ def run_experiment(
             "best_epoch": best_epoch,
             "idx_to_label": dataset_info["idx_to_label"],
             "label_to_idx": dataset_info["label_to_idx"],
+            "preproc": preproc_meta,
         },
     )
     print(f"TensorBoard logs: runs/{experiment_name}")
@@ -826,6 +1114,7 @@ def _save_top20_test_logits(
     device,
     top_k: int = 20,
     output_folder: str = "best_20_logits",
+    preproc_meta: dict | None = None,
 ):
     """
     Save test set logits if the model is among the top-K best models.
@@ -914,7 +1203,26 @@ def _save_top20_test_logits(
                 return image
         
         # Create test dataloader
-        test_transform = get_val_transforms(img_size=img_size)
+        # Try to match training preprocessing if available in checkpoint stats
+        preproc = preproc_meta or {}
+
+        effective_mean = preproc.get("mean")
+        effective_std = preproc.get("std")
+        effective_stain = preproc.get("stain_normalization")
+        apply_local = preproc.get("local", False)
+
+        # If data was normalized offline during training, avoid double stain normalization
+        if preproc.get("stain_applied_offline", False):
+            effective_stain = None
+            apply_local = False
+
+        test_transform = get_val_transforms(
+            img_size=img_size,
+            mean=effective_mean,
+            std=effective_std,
+            stain_normalization=effective_stain,
+            local=apply_local,
+        )
         test_dataset = TestDataset(test_dir, transform=test_transform)
         test_loader = DataLoader(
             test_dataset,
@@ -1208,10 +1516,12 @@ def run_inference(
     # =========================================================================
     print(f"\nLoading model from: {checkpoint_path}")
     
-    # Load checkpoint to determine model type
+    # Load checkpoint to determine model type and preprocessing metadata
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model_config = checkpoint.get("config", {})
     model_type = model_config.get("model_name", "resnet18").lower()
+    stats = checkpoint.get("stats", {})
+    preproc = stats.get("preproc", {})
     
     # Determine which model class to use based on config
     # First check if there's an explicit model_name in the config
@@ -1254,17 +1564,36 @@ def run_inference(
     # 3. Create Test DataLoader
     # =========================================================================
     print(f"\nLoading test data from: {test_dir}")
-    print(f"[Preprocessing] Training config: stain_normalization={stain_normalization}, local={local}")
-    
-    # CRITICAL FIX: For test inference, DISABLE stain normalization
-    # The issue is that test data comes raw but we don't know if it should be preprocessed or not
-    # To match training data distribution, use NO stain normalization for test
-    # (This assumes training data was either already preprocessed on disk OR the model learned to handle raw data)
-    
+
+    # Derive preprocessing to mirror training
+    # Priority: caller overrides -> checkpoint preproc -> defaults
+    effective_img_size = preproc.get("img_size", img_size)
+    effective_mean = preproc.get("mean", None)
+    effective_std = preproc.get("std", None)
+    effective_stain = (
+        stain_normalization
+        if stain_normalization is not None
+        else preproc.get("stain_normalization")
+    )
+    # Apply stain normalization if training used it (on-the-fly)
+    apply_local = local or preproc.get("local", False)
+
+    # If data was normalized offline, do NOT re-apply stain normalization
+    if preproc.get("stain_applied_offline", False):
+        effective_stain = None
+        apply_local = False
+
+    print(
+        f"[Preprocessing] Inference uses: img_size={effective_img_size}, "
+        f"stain_normalization={effective_stain}, local={apply_local}"
+    )
+
     transform = get_val_transforms(
-        img_size=img_size,
-        stain_normalization=None,  # DISABLE for test - use raw images
-        local=False  # Don't apply any on-the-fly preprocessing
+        img_size=effective_img_size,
+        mean=effective_mean,
+        std=effective_std,
+        stain_normalization=effective_stain,
+        local=apply_local,
     )
     test_dataset = TestDataset(test_dir=test_dir, transform=transform)
 

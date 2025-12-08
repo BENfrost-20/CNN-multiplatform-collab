@@ -431,17 +431,21 @@ def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
     import os
     num_workers = 0 if os.name == 'nt' else min(4, os.cpu_count() or 1)
 
-    # Create DataLoader with performance optimizations
-    return DataLoader(
-        ds,
-        batch_size=batch_size,
-        sampler=sampler,
-        shuffle=shuffle and sampler is None,
-        drop_last=drop_last,
-        num_workers=num_workers,
-        pin_memory=True,  # Faster GPU transfer
-        prefetch_factor=4,  # Load 4 batches ahead
-    )
+    # Build kwargs conditionally to avoid prefetch_factor error when num_workers=0
+    # shuffle must be False when a sampler is provided to avoid PyTorch errors
+    loader_kwargs = {
+        "dataset": ds,
+        "batch_size": batch_size,
+        "sampler": sampler,
+        "shuffle": (sampler is None) and shuffle,
+        "drop_last": drop_last,
+        "num_workers": num_workers,
+        "pin_memory": True,
+    }
+    if num_workers > 0:
+        loader_kwargs["prefetch_factor"] = 4  # Load 4 batches ahead
+
+    return DataLoader(**loader_kwargs)
 
 
 # =============================================================================
@@ -566,6 +570,10 @@ class FilteredImageDataset(Dataset):
 
         # Load image with OpenCV (BGR)
         image = cv2.imread(img_path)
+
+        # Gracefully handle missing/corrupt files to avoid crashing mid-epoch
+        if image is None:
+            raise ValueError(f"Failed to read image: {img_path}")
 
         # Remove black borders (skip if data is preprocessed)
         if not self.skip_crop_borders:
@@ -1027,6 +1035,7 @@ def prepare_dataloaders(
     stain_normalization: str = None,
     local: bool = False,
     use_weighted_sampler: bool = False,
+    persist_preprocessed: bool = False,
 ):
     """
     Complete data pipeline orchestrator that prepares train and validation dataloaders.
@@ -1090,6 +1099,59 @@ def prepare_dataloaders(
             pass
     """
 
+    stain_applied_offline = False
+
+    # --- AUTO-PREPROCESSING (offline) ---
+    # 1) Original path: local=False + stain_normalization -> preprocess once to disk
+    # 2) New path: local=True + persist_preprocessed=True + stain_normalization -> also preprocess once to disk
+    should_persist = (
+        stain_normalization is not None
+        and (
+            (not local)
+            or (local and persist_preprocessed)
+        )
+    )
+
+    if should_persist:
+        preprocessed_dir = f"{data_dir}_preprocessed"
+        preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
+        preprocessed_labels_path = os.path.join(preprocessed_dir, "train_labels.csv")
+
+        preprocessing_exists = (
+            os.path.exists(preprocessed_train_path)
+            and os.path.exists(preprocessed_labels_path)
+            and len(os.listdir(preprocessed_train_path)) > 0
+        )
+
+        if not preprocessing_exists:
+            print("\n" + "=" * 60)
+            print("AUTO-PREPROCESSING ENABLED (persisted to disk)")
+            print("=" * 60)
+            print(f"Preprocessing data with {stain_normalization} normalization...")
+            print("This will happen ONCE and save to disk for future speedup.\n")
+
+            from my_lib.preprocessing import run_full_preprocessing
+
+            run_full_preprocessing(
+                data_dir=data_dir,
+                output_base_dir=preprocessed_dir,
+                stain_normalization=stain_normalization,
+                crop_borders=True,
+                classification_json=classification_json,
+            )
+            print("✓ Preprocessing complete! Future runs will be much faster.\n")
+        else:
+            print(f"[DataModule] ✓ Using existing preprocessed data from: {preprocessed_dir}")
+            print(f"[DataModule]   (Found {len(os.listdir(preprocessed_train_path))} images)")
+
+        # Update paths to use preprocessed data; disable on-the-fly stain normalization
+        data_dir = preprocessed_dir
+        stain_normalization = None
+        # Once data is on disk, treat as local=False for transforms/cropping logic
+        local = False
+        stain_applied_offline = True
+    # --- AUTO-PREPROCESSING END ---
+
     # --- NORMALIZATION LOGIC START ---
     if mean is None or std is None:
         stats_file = os.path.join(data_dir, f"stats_{img_size}.json")
@@ -1117,45 +1179,6 @@ def prepare_dataloaders(
         f"[DataModule] Using Mean: {[round(x, 3) for x in mean]}, Std: {[round(x, 3) for x in std]}"
     )
     # --- NORMALIZATION LOGIC END ---
-
-    # --- AUTO-PREPROCESSING FOR local=False ---
-    # If local=False and stain_normalization is specified, preprocess data once
-    if not local and stain_normalization is not None:
-        preprocessed_dir = f"{data_dir}_preprocessed"
-        preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
-        preprocessed_labels_path = os.path.join(preprocessed_dir, "train_labels.csv")
-        
-        # Check if preprocessing already exists (both train_data and labels must exist)
-        preprocessing_exists = (
-            os.path.exists(preprocessed_train_path) and 
-            os.path.exists(preprocessed_labels_path) and
-            len(os.listdir(preprocessed_train_path)) > 0  # Ensure it's not empty
-        )
-        
-        if not preprocessing_exists:
-            print("\n" + "=" * 60)
-            print("AUTO-PREPROCESSING ENABLED (local=False)")
-            print("=" * 60)
-            print(f"Preprocessing data with {stain_normalization} normalization...")
-            print("This will happen ONCE and save to disk for future speedup.\n")
-            
-            from my_lib.preprocessing import run_full_preprocessing
-            run_full_preprocessing(
-                data_dir=data_dir,
-                output_base_dir=preprocessed_dir,
-                stain_normalization=stain_normalization,
-                crop_borders=True,
-                classification_json=classification_json,
-            )
-            print("✓ Preprocessing complete! Future runs will be much faster.\n")
-        else:
-            print(f"[DataModule] ✓ Using existing preprocessed data from: {preprocessed_dir}")
-            print(f"[DataModule]   (Found {len(os.listdir(preprocessed_train_path))} images)")
-        
-        # Update paths to use preprocessed data
-        data_dir = preprocessed_dir
-        stain_normalization = None  # Already normalized
-    # --- AUTO-PREPROCESSING END ---
 
     # torch.manual_seed(seed)
     # np.random.seed(seed)
@@ -1276,6 +1299,12 @@ def prepare_dataloaders(
         "train_size": len(train_idx),
         "val_size": len(val_idx),
         "img_size": img_size,
+        # Persist normalization stats so inference can mirror training distribution
+        "mean": mean,
+        "std": std,
+        "stain_applied_offline": stain_applied_offline,
+        "local": local,
+        "persist_preprocessed": persist_preprocessed,
     }
 
     print("\n=== DataLoaders Ready ===")

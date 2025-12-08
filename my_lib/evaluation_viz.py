@@ -28,13 +28,14 @@ def display_random_images(path="./data/training"):
     folder = os.listdir(path)
 
     for f in folder:
-        files = os.listdir(os.path.join(path, f))
+        class_dir = os.path.join(path, f)
+        files = os.listdir(class_dir)
         images = random.sample(files, 3)  # prendi 3 immagini a caso
 
         plt.figure(figsize=(10, 10))
         print(f)
         for i, filename in enumerate(images):
-            img = Image.open(os.path.join(folder_path, filename))
+            img = Image.open(os.path.join(class_dir, filename))
             plt.subplot(3, 3, i + 1)
             plt.imshow(img)
             plt.title(filename)
