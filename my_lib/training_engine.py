@@ -1255,10 +1255,16 @@ def run_inference(
     # =========================================================================
     print(f"\nLoading test data from: {test_dir}")
     print(f"[Preprocessing] stain_normalization={stain_normalization}, local={local}")
+    
+    # For test inference, we ALWAYS apply stain normalization if it was used in training,
+    # because test images are raw (never preprocessed). Set local=True to force application.
+    test_local = True if stain_normalization else local
+    print(f"[Preprocessing] Forcing test_local={test_local} for inference (test data is always raw)")
+    
     transform = get_val_transforms(
         img_size=img_size,
         stain_normalization=stain_normalization,
-        local=local
+        local=test_local
     )
     test_dataset = TestDataset(test_dir=test_dir, transform=transform)
 
