@@ -13,11 +13,118 @@ from tqdm import tqdm
 import pandas as pd
 
 
+# =============================================================================
+# Robust Background Cropping
+# =============================================================================
+
+def crop_tissue_region(img, min_aspect_ratio=0.3):
+    """
+    Robustly removes scanner padding and background by detecting tissue region.
+    
+    This function identifies the foreground (tissue) vs background (padding) by:
+    1. Converting BGR to HSV and analyzing color saturation/value
+    2. Using Otsu's threshold on the saturation channel to detect background
+    3. Applying morphological operations to clean up the mask
+    4. Finding the largest connected component (tissue region)
+    5. Computing a tight bounding box around the tissue
+    6. Cropping to this bounding box if large enough
+    
+    The approach is robust to:
+    - Black borders (pure black = low saturation, low value)
+    - White/grey padding (low saturation, high value)
+    - Near-uniform colored frames (any color with low saturation)
+    - Slightly worn edges (morphological operations remove small noise)
+    
+    Args:
+        img: BGR image (numpy array, HxWx3, uint8)
+        min_aspect_ratio: Minimum acceptable crop size relative to original.
+                         If crop < min_aspect_ratio * min(H,W), return original.
+    
+    Returns:
+        Cropped BGR image, or original if no valid tissue region found
+    """
+    if img is None:
+        return img
+    
+    h, w = img.shape[:2]
+    
+    # Convert BGR to HSV for better background/foreground separation
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    saturation = hsv[:, :, 1]  # Saturation channel
+    value = hsv[:, :, 2]        # Value channel
+    
+    # Background typically has very low saturation (nearly grey/white/black).
+    # Tissue has higher saturation due to H&E stains.
+    # Use Otsu's threshold on saturation to find foreground (tissue) mask.
+    try:
+        sat_thresh, sat_mask = cv2.threshold(
+            saturation, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+    except Exception:
+        # Fallback if Otsu fails (e.g., all uniform image)
+        sat_mask = cv2.threshold(saturation, 30, 255, cv2.THRESH_BINARY)[1]
+    
+    # Also apply a threshold on value: remove nearly black pixels (value < 20)
+    # to filter out pure black padding
+    value_mask = cv2.threshold(value, 20, 255, cv2.THRESH_BINARY)[1]
+    
+    # Combine: foreground = high saturation AND not too dark
+    foreground_mask = cv2.bitwise_and(sat_mask, value_mask)
+    
+    # Morphological operations to clean up small noise and fill small holes
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, kernel)  # Remove noise
+    foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, kernel)  # Fill holes
+    
+    # Find connected components and extract the largest one (tissue)
+    num_labels, labels_map = cv2.connectedComponents(foreground_mask, connectivity=8)
+    
+    if num_labels <= 1:
+        # No tissue region found; return original image
+        return img
+    
+    # Find the largest connected component (excluding background label=0)
+    largest_label = 1
+    largest_area = cv2.countNonZero(labels_map == 1)
+    for label_id in range(2, num_labels):
+        area = cv2.countNonZero(labels_map == label_id)
+        if area > largest_area:
+            largest_area = area
+            largest_label = label_id
+    
+    # Extract the tissue region mask
+    tissue_mask = (labels_map == largest_label).astype(np.uint8) * 255
+    
+    # Find bounding box of the tissue region
+    contours, _ = cv2.findContours(tissue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
+    if not contours:
+        return img
+    
+    # Use the largest contour's bounding box
+    c = max(contours, key=cv2.contourArea)
+    x, y, bw, bh = cv2.boundingRect(c)
+    
+    # Sanity check: only crop if the bounding box is reasonably large
+    # (avoid cropping away most of the image due to noise)
+    min_size = int(min_aspect_ratio * min(h, w))
+    if bw >= min_size and bh >= min_size:
+        return img[y : y + bh, x : x + bw]
+    
+    # If crop is too small, return original image
+    return img
+
+
+# =============================================================================
+# Preprocessing Functions
+# =============================================================================
+
 def preprocess_stain_normalization(
     data_dir: str,
     output_dir: str,
     method: str = 'macenko',
     classification_json: str = None,
+    crop_tissue: bool = True,
 ):
     """
     Apply stain normalization to all training images and save to new directory.
@@ -31,6 +138,7 @@ def preprocess_stain_normalization(
         output_dir: Path where normalized images will be saved
         method: 'macenko' or 'reinhard'
         classification_json: Optional JSON to get list of files to process
+        crop_tissue: If True, also crops tissue region to remove padding/background
     """
     from my_lib.data_module import MacenkoNormalizer, ReinhardNormalizer
     
@@ -44,6 +152,8 @@ def preprocess_stain_normalization(
     
     print(f"\n{'='*60}")
     print(f"PREPROCESSING: {method.upper()} Stain Normalization")
+    if crop_tissue:
+        print(f"               + Tissue Region Cropping")
     print(f"{'='*60}")
     print(f"Input:  {data_dir}")
     print(f"Output: {output_dir}")
@@ -58,7 +168,7 @@ def preprocess_stain_normalization(
     print(f"\nProcessing {len(image_files)} images...")
     
     # Process each image
-    for filename in tqdm(image_files, desc="Normalizing"):
+    for filename in tqdm(image_files, desc="Normalizing + Cropping" if crop_tissue else "Normalizing"):
         input_path = os.path.join(data_dir, filename)
         output_path = os.path.join(output_dir, filename)
         
@@ -67,6 +177,10 @@ def preprocess_stain_normalization(
         if img is None:
             print(f"Warning: Could not load {filename}")
             continue
+        
+        # Crop tissue region if enabled (before normalization is more robust)
+        if crop_tissue:
+            img = crop_tissue_region(img, min_aspect_ratio=0.3)
         
         # Convert BGR to RGB
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -80,30 +194,33 @@ def preprocess_stain_normalization(
         # Save
         cv2.imwrite(output_path, img_bgr)
     
-    print(f"\n✓ Preprocessing complete! Normalized images saved to: {output_dir}")
+    print(f"\n✓ Preprocessing complete! Images saved to: {output_dir}")
+    if crop_tissue:
+        print(f"  Images include tissue region cropping (no padding/background)")
     print(f"  Update your data_dir to '{output_dir}' and set stain_normalization=None")
 
 
 def preprocess_crop_borders(
     data_dir: str,
     output_dir: str = None,
-    tol: int = 10,
     inplace: bool = False,
 ):
     """
-    Remove black borders from all images and save (or overwrite).
+    Robustly remove scanner padding and background from all images.
     
-    This preprocessing step eliminates the bottleneck of running contour detection
-    during training. Run this once to crop all images.
+    This preprocessing step uses HSV color analysis to detect tissue regions
+    and removes padding regardless of its color (black, white, grey, etc).
+    
+    This eliminates the bottleneck of running border detection during training.
+    Run this once to crop all images.
     
     Args:
         data_dir: Path to directory containing images
         output_dir: Path where cropped images will be saved (if None and inplace=False, will create data_dir_cropped)
-        tol: Tolerance for black pixel detection (default: 10)
         inplace: If True, overwrites original images (default: False)
     """
     print(f"\n{'='*60}")
-    print(f"PREPROCESSING: Black Border Removal")
+    print(f"PREPROCESSING: Tissue Region Cropping")
     print(f"{'='*60}")
     print(f"Input:  {data_dir}")
     
@@ -132,7 +249,7 @@ def preprocess_crop_borders(
     print(f"\nProcessing {len(image_files)} images...")
     
     # Process each image
-    for filename in tqdm(image_files, desc="Cropping"):
+    for filename in tqdm(image_files, desc="Cropping tissue regions"):
         input_path = os.path.join(data_dir, filename)
         output_path = os.path.join(output_dir, filename)
         
@@ -142,41 +259,14 @@ def preprocess_crop_borders(
             print(f"Warning: Could not load {filename}")
             continue
         
-        # Crop black borders
-        img_cropped = _crop_black_borders(img, tol=tol)
+        # Robustly crop tissue region (handles any background color)
+        img_cropped = crop_tissue_region(img, min_aspect_ratio=0.3)
         
         # Save
         cv2.imwrite(output_path, img_cropped)
     
     print(f"\n✓ Preprocessing complete! Cropped images saved to: {output_dir}")
-
-
-def _crop_black_borders(img, tol=10):
-    """
-    Removes black padding/gradients by finding the bounding box of non-black pixels.
-    Returns the cropped image (in-memory, no file saving).
-    """
-    if img is None:
-        return img
-
-    # Convert to grayscale and threshold
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
-
-    # Find contours of the non-black content
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    if contours:
-        # Find the largest contour
-        c = max(contours, key=cv2.contourArea)
-        x, y, w, h = cv2.boundingRect(c)
-
-        # Sanity check: If crop is too small, return original
-        if w > 50 and h > 50:
-            return img[y : y + h, x : x + w]
-
-    # Return original if no valid crop found
-    return img
+    print(f"  Images contain only tissue content (no padding or background)")
 
 
 def run_full_preprocessing(

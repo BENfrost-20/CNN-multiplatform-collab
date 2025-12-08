@@ -16,6 +16,49 @@ from tqdm import tqdm
 
 
 # =============================================================================
+# Utility Functions for Border Detection
+# =============================================================================
+
+def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_threshold=1e-3):
+    """
+    Detect residual uniform borders in a tensor image [C,H,W].
+    
+    Checks the four outer bands (top, bottom, left, right) and computes their
+    per-channel standard deviation. If any edge band has std < std_threshold,
+    logs a warning.
+    
+    This is useful for debugging: call only when DEBUG_BORDERS=1 is set.
+    
+    Args:
+        image_tensor: Tensor of shape [C, H, W], values in [0, 1] or [0, 255]
+        sample_idx: Optional sample index for logging
+        edge_width: Width of edge band to check (pixels)
+        std_threshold: If std < this, consider edge uniform
+    """
+    if os.getenv("DEBUG_BORDERS", "0") != "1":
+        return  # Skip if not debugging
+    
+    if image_tensor.ndim != 3:
+        return
+    
+    c, h, w = image_tensor.shape
+    
+    # Check all four edges
+    edges = {
+        "top": image_tensor[:, :edge_width, :],
+        "bottom": image_tensor[:, -edge_width:, :],
+        "left": image_tensor[:, :, :edge_width],
+        "right": image_tensor[:, :, -edge_width:],
+    }
+    
+    for edge_name, edge_band in edges.items():
+        edge_std = edge_band.std()
+        if edge_std < std_threshold:
+            idx_str = f" {sample_idx}" if sample_idx is not None else ""
+            print(f"[DataModule] Warning: uniform {edge_name} edge detected in sample{idx_str} (std={edge_std:.6f})")
+
+
+# =============================================================================
 # Color Normalization (Macenko & Reinhard)
 # =============================================================================
 
@@ -566,10 +609,11 @@ class FilteredImageDataset(Dataset):
         
         Pipeline:
         1. Load image from disk (BGR format)
-        2. Remove black borders using contour detection
+        2. Crop tissue region (remove padding/background) if not using preprocessed data
         3. Convert to RGB
         4. Apply caccola overlay if enabled (not for blob images)
         5. Apply albumentations transforms
+        6. (Optional) Debug check for residual uniform borders
         
         Args:
             idx: Index of sample to load
@@ -587,9 +631,9 @@ class FilteredImageDataset(Dataset):
         if image is None:
             raise ValueError(f"Failed to read image: {img_path}")
 
-        # Remove black borders (skip if data is preprocessed)
+        # Robustly crop tissue region (skip if data is preprocessed)
         if not self.skip_crop_borders:
-            image = self._crop_black_borders(image, tol=10)
+            image = self._crop_tissue_region(image, min_aspect_ratio=0.3)
 
         # Convert to RGB
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -602,34 +646,108 @@ class FilteredImageDataset(Dataset):
         if self.transform:
             transformed = self.transform(image=image)
             image = transformed["image"]
+        
+        # Debug: check for residual uniform borders (only if DEBUG_BORDERS=1)
+        if isinstance(image, torch.Tensor):
+            debug_edge_uniformity(image, sample_idx=idx)
 
         return image, label
 
-    def _crop_black_borders(self, img, tol=10):
+    def _crop_tissue_region(self, img, min_aspect_ratio=0.3):
         """
-        Removes black padding/gradients by finding the bounding box of non-black pixels.
-        Returns the cropped image (in-memory, no file saving).
+        Robustly removes scanner padding and background by detecting tissue region.
+        
+        This function identifies the foreground (tissue) vs background (padding) by:
+        1. Converting BGR to HSV and analyzing color saturation/value
+        2. Using Otsu's threshold on the saturation channel to detect background
+        3. Applying morphological operations to clean up the mask
+        4. Finding the largest connected component (tissue region)
+        5. Computing a tight bounding box around the tissue
+        6. Cropping to this bounding box if large enough
+        
+        The approach is robust to:
+        - Black borders (pure black = low saturation, low value)
+        - White/grey padding (low saturation, high value)
+        - Near-uniform colored frames (any color with low saturation)
+        - Slightly worn edges (morphological operations remove small noise)
+        
+        Args:
+            img: BGR image (numpy array, HxWx3, uint8)
+            min_aspect_ratio: Minimum acceptable crop size relative to original.
+                             If crop < min_aspect_ratio * min(H,W), return original.
+        
+        Returns:
+            Cropped BGR image, or original if no valid tissue region found
         """
         if img is None:
             return img
-
-        # Convert to grayscale and threshold
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        _, mask = cv2.threshold(gray, tol, 255, cv2.THRESH_BINARY)
-
-        # Find contours of the non-black content
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        if contours:
-            # Find the largest contour
-            c = max(contours, key=cv2.contourArea)
-            x, y, w, h = cv2.boundingRect(c)
-
-            # Sanity check: If crop is too small, return original
-            if w > 50 and h > 50:
-                return img[y : y + h, x : x + w]
-
-        # Return original if no valid crop found
+        
+        h, w = img.shape[:2]
+        
+        # Convert BGR to HSV for better background/foreground separation
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        saturation = hsv[:, :, 1]  # Saturation channel
+        value = hsv[:, :, 2]        # Value channel
+        
+        # Background typically has very low saturation (nearly grey/white/black).
+        # Tissue has higher saturation due to H&E stains.
+        # Use Otsu's threshold on saturation to find foreground (tissue) mask.
+        try:
+            sat_thresh, sat_mask = cv2.threshold(
+                saturation, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            )
+        except Exception:
+            # Fallback if Otsu fails (e.g., all uniform image)
+            sat_mask = cv2.threshold(saturation, 30, 255, cv2.THRESH_BINARY)[1]
+        
+        # Also apply a threshold on value: remove nearly black pixels (value < 20)
+        # to filter out pure black padding
+        value_mask = cv2.threshold(value, 20, 255, cv2.THRESH_BINARY)[1]
+        
+        # Combine: foreground = high saturation AND not too dark
+        foreground_mask = cv2.bitwise_and(sat_mask, value_mask)
+        
+        # Morphological operations to clean up small noise and fill small holes
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, kernel)  # Remove noise
+        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, kernel)  # Fill holes
+        
+        # Find connected components and extract the largest one (tissue)
+        num_labels, labels_map = cv2.connectedComponents(foreground_mask, connectivity=8)
+        
+        if num_labels <= 1:
+            # No tissue region found; return original image
+            return img
+        
+        # Find the largest connected component (excluding background label=0)
+        largest_label = 1
+        largest_area = cv2.countNonZero(labels_map == 1)
+        for label_id in range(2, num_labels):
+            area = cv2.countNonZero(labels_map == label_id)
+            if area > largest_area:
+                largest_area = area
+                largest_label = label_id
+        
+        # Extract the tissue region mask
+        tissue_mask = (labels_map == largest_label).astype(np.uint8) * 255
+        
+        # Find bounding box of the tissue region
+        contours, _ = cv2.findContours(tissue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if not contours:
+            return img
+        
+        # Use the largest contour's bounding box
+        c = max(contours, key=cv2.contourArea)
+        x, y, bw, bh = cv2.boundingRect(c)
+        
+        # Sanity check: only crop if the bounding box is reasonably large
+        # (avoid cropping away most of the image due to noise)
+        min_size = int(min_aspect_ratio * min(h, w))
+        if bw >= min_size and bh >= min_size:
+            return img[y : y + bh, x : x + bw]
+        
+        # If crop is too small, return original image
         return img
 
     @property
@@ -841,8 +959,13 @@ def get_train_transforms(
     OPTIMIZED: Reduced augmentations from 17+ to 6 essential transforms.
     Removed expensive operations: ElasticTransform, CLAHE, ISO noise, etc.
     
+    NOTE: Tissue region cropping (removal of scanner padding/background) is applied
+    BEFORE these transforms, in FilteredImageDataset.__getitem__ via _crop_tissue_region.
+    This ensures the network only sees tissue content, not artificial frames.
+    
     Transform pipeline:
-    1. RandomResizedCrop: Crops 80-100% and resizes to img_size x img_size (eliminates padding, provides spatial jitter)
+    1. RandomResizedCrop: Crops 80-100% and resizes to img_size x img_size
+       (provides spatial jitter on already-cropped tissue images)
     2. [Optional] Stain normalization (only if local=True)
     3. Essential augmentations (flips, rotation, color, noise)
     4. Normalize: Standardize using ImageNet or custom mean/std
@@ -916,13 +1039,17 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
     Create Albumentations transform pipeline for validation/test data.
     
     Uses Resize to enforce consistent output dimensions:
-    - Resizes all images to img_size x img_size
+    - Resizes all images to img_size x img_size (no padding)
     - This ensures all batches have matching tensor dimensions
     - No augmentations for fair evaluation
     
+    NOTE: Tissue region cropping (removal of scanner padding/background) is applied
+    BEFORE these transforms, in FilteredImageDataset.__getitem__ via _crop_tissue_region.
+    This ensures the network only sees tissue content, not artificial frames.
+    
     Transform pipeline:
-    1. Resize: Scale to img_size x img_size (enforces consistency)
-    2. [Optional] Stain normalization (Macenko or Reinhard)
+    1. Resize: Scale to img_size x img_size (enforces consistency, no padding)
+    2. [Optional] Stain normalization (only if local=True)
     3. Normalize: Standardize using ImageNet or custom mean/std
     4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
     
@@ -931,6 +1058,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
         mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
         std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
         stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
+        local: If True, applies stain normalization on-the-fly. If False, expects preprocessed data.
     
     Returns:
         A.Compose object with the transform pipeline
