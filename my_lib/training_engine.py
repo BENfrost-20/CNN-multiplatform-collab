@@ -1,5 +1,6 @@
 import os
 import gc
+import copy
 
 import numpy as np
 import torch
@@ -17,8 +18,36 @@ from my_lib.model import ResNet18, EfficientNetBN
 from my_lib.utils import log_metrics_to_tensorboard
 
 
+def _mixup_batch(inputs, targets, alpha):
+    """Apply MixUp augmentation to a batch.
+
+    Returns mixed inputs and paired targets (y_a, y_b, lam) to compute
+    lam * CE(logits, y_a) + (1 - lam) * CE(logits, y_b).
+    """
+    if alpha <= 0:
+        return inputs, targets, targets, 1.0
+
+    lam = np.random.beta(alpha, alpha)
+    batch_size = inputs.size(0)
+    index = torch.randperm(batch_size, device=inputs.device)
+    mixed_inputs = lam * inputs + (1 - lam) * inputs[index]
+    targets_a, targets_b = targets, targets[index]
+    return mixed_inputs, targets_a, targets_b, lam
+
+
 def train_one_epoch(
-    model, train_loader, criterion, optimizer, scaler, device, l1_lambda=0, l2_lambda=0
+    model,
+    train_loader,
+    criterion,
+    optimizer,
+    scaler,
+    device,
+    l1_lambda=0,
+    l2_lambda=0,
+    mixup_alpha=0.0,
+    grad_clip=None,
+    ema_model=None,
+    ema_decay=0.999,
 ):
     """
     Perform one complete training epoch through the entire training dataset.
@@ -46,6 +75,10 @@ def train_one_epoch(
     for batch_idx, (inputs, targets) in enumerate(train_loader):
         # Move data to device (GPU/CPU)
         inputs, targets = inputs.to(device), targets.to(device)
+        original_targets = targets  # keep for metrics
+
+        # MixUp augmentation (applied only if alpha > 0)
+        inputs, targets_a, targets_b, lam = _mixup_batch(inputs, targets, mixup_alpha)
 
         # Clear gradients from previous step
         optimizer.zero_grad(set_to_none=True)
@@ -55,7 +88,10 @@ def train_one_epoch(
             device_type=device.type, enabled=(device.type == "cuda")
         ):
             logits = model(inputs)
-            loss = criterion(logits, targets)
+            if mixup_alpha > 0:
+                loss = lam * criterion(logits, targets_a) + (1 - lam) * criterion(logits, targets_b)
+            else:
+                loss = criterion(logits, targets)
             
             # Store base loss for metrics (without regularization)
             base_loss = loss.item()
@@ -68,14 +104,28 @@ def train_one_epoch(
 
         # Backward pass with gradient scaling
         scaler.scale(loss).backward()
+
+        # Optional gradient clipping (unscaled to avoid amp issues)
+        if grad_clip is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+
         scaler.step(optimizer)
         scaler.update()
+
+        # EMA update (keeps a shadow model for smoother eval)
+        if ema_model is not None:
+            with torch.no_grad():
+                for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+                    p_ema.data.mul_(ema_decay).add_(p.detach().data, alpha=1 - ema_decay)
+                for b_ema, b in zip(ema_model.buffers(), model.buffers()):
+                    b_ema.copy_(b)
 
         # Accumulate metrics (using base loss without regularization for fair comparison)
         running_loss += base_loss * inputs.size(0)
         predictions = logits.argmax(dim=1)
         all_predictions.append(predictions.cpu().numpy())
-        all_targets.append(targets.cpu().numpy())
+        all_targets.append(original_targets.cpu().numpy())
 
     # Calculate epoch metrics
     epoch_loss = running_loss / len(train_loader.dataset)
@@ -155,6 +205,11 @@ def fit(
     writer=None,
     verbose=10,
     experiment_name="",
+    scheduler=None,
+    mixup_alpha=0.0,
+    grad_clip=None,
+    use_ema=False,
+    ema_decay=0.999,
 ):
     """
     Train the neural network model on the training data and validate on the validation data.
@@ -193,6 +248,12 @@ def fit(
 
     print(f"Training {epochs} epochs...")
 
+    # Optional EMA model for smoother evaluation
+    ema_model = copy.deepcopy(model) if use_ema else None
+    if ema_model is not None:
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
+
     # Main training loop: iterate through epochs
     for epoch in range(1, epochs + 1):
         # Forward pass through training data, compute gradients, update weights
@@ -205,10 +266,19 @@ def fit(
             device,
             l1_lambda,
             l2_lambda,
+            mixup_alpha,
+            grad_clip,
+            ema_model,
+            ema_decay,
         )
 
         # Evaluate model on validation data without updating weights
-        val_loss, val_f1 = validate_one_epoch(model, val_loader, criterion, device)
+        model_for_eval = ema_model if ema_model is not None else model
+        val_loss, val_f1 = validate_one_epoch(model_for_eval, val_loader, criterion, device)
+
+        # Scheduler step (epoch-level)
+        if scheduler is not None:
+            scheduler.step()
 
         # Store metrics for plotting and analysis
         training_history["train_loss"].append(train_loss)
@@ -243,8 +313,9 @@ def fit(
             if is_improvement:
                 best_metric = current_metric
                 best_epoch = epoch
-                # Save state dict for quick restore during training
-                torch.save(model.state_dict(), "models/" + experiment_name + "_best.pt")
+                # Save state dict for quick restore during training (use EMA weights if enabled)
+                model_to_save = ema_model if ema_model is not None else model
+                torch.save(model_to_save.state_dict(), "models/" + experiment_name + "_best.pt")
                 patience_counter = 0
             else:
                 patience_counter += 1
@@ -260,6 +331,10 @@ def fit(
         print(
             f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
         )
+
+    # If EMA was used, ensure returned model carries EMA weights
+    if use_ema and ema_model is not None:
+        model.load_state_dict(ema_model.state_dict())
 
     # Close TensorBoard writer
     if writer is not None:
@@ -318,12 +393,13 @@ def run_experiment(
         "experiment_name": "resnet18_baseline",
         "data_dir": "data",
         "classification_json": "manual_fix_classification_report.json",
-        "img_size": 224,
-        "batch_size": 32,
+        "img_size": 352,
+        "batch_size": 24,
         "val_split": 0.2,
-        "caccola_prob": 0.0,
-        "epochs": 5,
-        "lr": 1e-4,
+        "caccola_prob": 0.2,
+        "epochs": 60,
+        "warmup_epochs": 5,
+        "lr": 3e-4,
         "weight_decay": 1e-4,
         "l1_lambda": 0.0,
         "l2_lambda": 0.0,
@@ -336,6 +412,11 @@ def run_experiment(
         "use_self_cleaning": False,
         "self_cleaning_models": 3,
         "self_cleaning_folder": "self_cleaning_predictions",
+        "label_smoothing": 0.05,
+        "mixup_alpha": 0.2,
+        "grad_clip": 1.0,
+        "use_ema": True,
+        "ema_decay": 0.999,
     }
     if hyperparams_dict is None:
         hyperparams_dict = {}
@@ -365,6 +446,7 @@ def run_experiment(
     val_split = hyperparams["val_split"]
     caccola_prob = hyperparams["caccola_prob"]
     epochs = hyperparams["epochs"]
+    warmup_epochs = hyperparams.get("warmup_epochs", 0)
     lr = hyperparams["lr"]
     weight_decay = hyperparams["weight_decay"]
     l1_lambda = hyperparams["l1_lambda"]
@@ -375,6 +457,11 @@ def run_experiment(
     verbose = hyperparams["verbose"]
     stain_normalization = hyperparams["stain_normalization"]
     local = hyperparams["local"]
+    label_smoothing = hyperparams.get("label_smoothing", 0.0)
+    mixup_alpha = hyperparams.get("mixup_alpha", 0.0)
+    grad_clip = hyperparams.get("grad_clip", None)
+    use_ema = hyperparams.get("use_ema", False)
+    ema_decay = hyperparams.get("ema_decay", 0.999)
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -480,13 +567,32 @@ def run_experiment(
     class_weights = torch.tensor([total_samples / (num_classes * class_counts[i]) for i in range(num_classes)], dtype=torch.float32).to(device)
     
     print(f"Class weights (for balancing): {class_weights.tolist()}")
-    criterion = torch.nn.CrossEntropyLoss(weight=class_weights)
+    criterion = torch.nn.CrossEntropyLoss(
+        weight=class_weights, label_smoothing=label_smoothing
+    )
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
         weight_decay=weight_decay,
     )
     scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+
+    # LR scheduler: linear warmup then cosine decay
+    cosine_epochs = max(1, epochs - warmup_epochs)
+    if warmup_epochs > 0:
+        warmup_sched = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=1e-3, total_iters=warmup_epochs
+        )
+        cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=cosine_epochs, eta_min=0.0
+        )
+        scheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=cosine_epochs, eta_min=0.0
+        )
 
     # TensorBoard writer
     use_tensorboard = hyperparams.get("use_tensorboard", True) and TENSORBOARD_AVAILABLE
@@ -575,6 +681,11 @@ def run_experiment(
             writer=writer,
             verbose=verbose,
             experiment_name=experiment_name,
+            scheduler=scheduler,
+            mixup_alpha=mixup_alpha,
+            grad_clip=grad_clip,
+            use_ema=use_ema,
+            ema_decay=ema_decay,
         )
     # =========================================================================
     # 5. Final Summary
