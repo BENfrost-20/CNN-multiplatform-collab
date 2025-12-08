@@ -1254,12 +1254,19 @@ def run_inference(
     # 3. Create Test DataLoader
     # =========================================================================
     print(f"\nLoading test data from: {test_dir}")
-    print(f"[Preprocessing] stain_normalization={stain_normalization}, local={local}")
+    print(f"[Preprocessing] Training was done with: stain_normalization={stain_normalization}, local={local}")
     
-    # For test inference, we ALWAYS apply stain normalization if it was used in training,
-    # because test images are raw (never preprocessed). Set local=True to force application.
-    test_local = True if stain_normalization else local
-    print(f"[Preprocessing] Forcing test_local={test_local} for inference (test data is always raw)")
+    # Critical insight: Test data is ALWAYS raw (unpreprocessed)
+    # - If training used local=False: training data was preprocessed, so test must match → apply stain norm
+    # - If training used local=True: training data was not preprocessed, so test should NOT apply stain norm
+    # Therefore: test_local should be OPPOSITE of training local when stain_normalization is used
+    
+    if stain_normalization:
+        test_local = not local  # Invert the logic for test
+        print(f"[Preprocessing] Test will use local={test_local} (raw test data needs preprocessing)")
+    else:
+        test_local = local
+        print(f"[Preprocessing] Test will use local={test_local} (no stain normalization)")
     
     transform = get_val_transforms(
         img_size=img_size,
