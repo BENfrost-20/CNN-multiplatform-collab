@@ -1151,13 +1151,15 @@ def run_inference(
     img_size: int = 224,
     batch_size: int = 32,
     device: str = None,
+    stain_normalization: str = None,
+    local: bool = False,
 ):
     """
     Load a trained model and run inference on the test set.
 
     This function:
     1. Loads the model from a checkpoint
-    2. Creates a test dataloader with validation transforms
+    2. Creates a test dataloader with validation transforms (matching training preprocessing)
     3. Runs inference on all test images
     4. Saves predictions to a CSV file
 
@@ -1168,6 +1170,8 @@ def run_inference(
         img_size: Image size (should match training)
         batch_size: Batch size for inference
         device: Device to use ('cuda' or 'cpu', auto-detected if None)
+        stain_normalization: Stain normalization method ('macenko', 'reinhard', or None) - must match training!
+        local: Whether preprocessing happens on-the-fly (True) or expects preprocessed data (False) - must match training!
 
     Returns:
         pandas DataFrame with predictions
@@ -1250,7 +1254,12 @@ def run_inference(
     # 3. Create Test DataLoader
     # =========================================================================
     print(f"\nLoading test data from: {test_dir}")
-    transform = get_val_transforms(img_size=img_size)
+    print(f"[Preprocessing] stain_normalization={stain_normalization}, local={local}")
+    transform = get_val_transforms(
+        img_size=img_size,
+        stain_normalization=stain_normalization,
+        local=local
+    )
     test_dataset = TestDataset(test_dir=test_dir, transform=transform)
 
     # macOS multiprocessing spawn mode has pickle issues, use single process
