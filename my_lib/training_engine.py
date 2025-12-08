@@ -1622,6 +1622,7 @@ def run_inference(
 
     all_filenames = []
     all_predictions = []
+    all_logits = []
     
     total_batches = len(test_loader)
     print(f"Processing {total_batches} batches...")
@@ -1639,9 +1640,11 @@ def run_inference(
 
             # Get predictions
             predictions = logits.argmax(dim=1).cpu().numpy()
+            logits_cpu = logits.cpu().numpy()
 
             all_filenames.extend(filenames)
             all_predictions.extend(predictions)
+            all_logits.append(logits_cpu)
             
             # Progress feedback
             if (batch_idx + 1) % 10 == 0 or (batch_idx + 1) == total_batches:
@@ -1662,10 +1665,23 @@ def run_inference(
     # Save to CSV
     df.to_csv(output_csv, index=False)
 
+    # =========================================================================
+    # 6. Save Logits
+    # =========================================================================
+    # Concatenate all logits
+    all_logits_array = np.concatenate(all_logits, axis=0)
+    
+    # Save logits to numpy file with similar naming
+    logits_output_path = output_csv.replace(".csv", "_logits.npy")
+    np.save(logits_output_path, all_logits_array)
+    print(f"Logits saved to: {logits_output_path}")
+    print(f"Logits shape: {all_logits_array.shape}")
+
     print(f"\n{'=' * 60}")
     print("INFERENCE COMPLETE")
     print(f"{'=' * 60}")
     print(f"Predictions saved to: {output_csv}")
+    print(f"Logits saved to: {logits_output_path}")
     print(f"Total samples: {len(df)}")
     print("\nLabel distribution:")
     print(df["label"].value_counts())
