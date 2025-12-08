@@ -1052,11 +1052,15 @@ def run_inference(
     transform = get_val_transforms(img_size=img_size)
     test_dataset = TestDataset(test_dir=test_dir, transform=transform)
 
+    # macOS multiprocessing spawn mode has pickle issues, use single process
+    import platform
+    num_workers = 0 if platform.system() == "Darwin" else 4
+
     test_loader = torch.utils.data.DataLoader(
         test_dataset,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=4,
+        num_workers=num_workers,
         pin_memory=True,
     )
 
@@ -1067,15 +1071,19 @@ def run_inference(
 
     all_filenames = []
     all_predictions = []
+    
+    total_batches = len(test_loader)
+    print(f"Processing {total_batches} batches...")
 
     with torch.no_grad():
-        for images, filenames in test_loader:
+        for batch_idx, (images, filenames) in enumerate(test_loader):
             images = images.to(device)
 
-            # Forward pass
-            with torch.amp.autocast(
-                device_type=device.type, enabled=(device.type == "cuda")
-            ):
+            # Forward pass (disable autocast for MPS)
+            if device.type == "cuda":
+                with torch.amp.autocast(device_type="cuda"):
+                    logits = model(images)
+            else:
                 logits = model(images)
 
             # Get predictions
@@ -1083,6 +1091,10 @@ def run_inference(
 
             all_filenames.extend(filenames)
             all_predictions.extend(predictions)
+            
+            # Progress feedback
+            if (batch_idx + 1) % 10 == 0 or (batch_idx + 1) == total_batches:
+                print(f"Processed {batch_idx + 1}/{total_batches} batches ({len(all_predictions)} images)...")
 
     # =========================================================================
     # 5. Create and Save CSV
