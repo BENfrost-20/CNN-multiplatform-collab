@@ -868,7 +868,7 @@ def get_train_transforms(
         # This avoids padding and provides natural spatial augmentation.
         # scale=(0.8, 1.0): Crops 80-100% of image, ensuring visible content
         # ratio=(0.95, 1.05): Maintains near-square aspect ratio
-        A.RandomResizedCrop(size=img_size, scale=(0.8, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
+        A.RandomResizedCrop(size=(img_size, img_size), scale=(0.8, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
     ]
     
     # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
