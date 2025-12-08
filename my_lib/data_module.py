@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 from albumentations.pytorch import ToTensorV2
 from sklearn.model_selection import StratifiedShuffleSplit
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from tqdm import tqdm
 
 
@@ -410,7 +410,7 @@ def make_split(train_ds, val_pct):
     return train_subset, val_subset
 
 
-def make_loader(ds, batch_size, shuffle, drop_last):
+def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
     """
     Creates an optimized PyTorch DataLoader with performance configurations.
     
@@ -435,7 +435,8 @@ def make_loader(ds, batch_size, shuffle, drop_last):
     return DataLoader(
         ds,
         batch_size=batch_size,
-        shuffle=shuffle,
+        sampler=sampler,
+        shuffle=shuffle and sampler is None,
         drop_last=drop_last,
         num_workers=num_workers,
         pin_memory=True,  # Faster GPU transfer
@@ -834,34 +835,42 @@ def get_train_transforms(
         std = [0.229, 0.224, 0.225]  # ImageNet defaults
 
     transforms_list = [
-        # Resize to fixed dimensions (ensures consistent batch sizes)
-        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+        # Use RandomResizedCrop to add scale/translation diversity while keeping output size
+        A.RandomResizedCrop(
+            height=img_size,
+            width=img_size,
+            scale=(0.85, 1.0),
+            ratio=(0.9, 1.1),
+            interpolation=cv2.INTER_LINEAR,
+        ),
     ]
     
     # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
     if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
     
-    transforms_list.extend([
-            # ========== OPTIMIZED AUGMENTATION SET ==========
-            # Keep only essential augmentations for 2-3x speedup
-            
+        transforms_list.extend([
+            # ========== AUGMENTATION SET (balanced for histo) ==========
             # Geometric invariance
             A.HorizontalFlip(p=0.5),
             A.VerticalFlip(p=0.5),
-            A.Rotate(limit=30, p=0.3),
-            
+            A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=20, p=0.4),
+
             # Color/intensity
-            A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.3),
-            
-            # Noise (keep only Gaussian)
+            A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.4),
+            A.HueSaturationValue(hue_shift_limit=8, sat_shift_limit=12, val_shift_limit=8, p=0.3),
+
+            # Texture/blur + occlusion
+            A.GaussianBlur(blur_limit=(3, 5), p=0.2),
+            A.CoarseDropout(max_holes=1, max_height=int(0.15 * img_size), max_width=int(0.15 * img_size),
+                    min_holes=1, min_height=int(0.05 * img_size), min_width=int(0.05 * img_size), p=0.3),
             A.GaussNoise(p=0.2),
-            
+
             # ========================================
             # Normalize and convert to tensor
             A.Normalize(mean=mean, std=std),
             ToTensorV2(),
-    ])
+        ])
     
     return A.Compose(transforms_list)
 
@@ -1015,6 +1024,7 @@ def prepare_dataloaders(
     caccola_prob: float = 0.5,
     stain_normalization: str = None,
     local: bool = False,
+    use_weighted_sampler: bool = False,
 ):
     """
     Complete data pipeline orchestrator that prepares train and validation dataloaders.
@@ -1050,6 +1060,7 @@ def prepare_dataloaders(
         caccola_prob: Probability of applying caccola per sample (default: 0.5)
         stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
         local: If False, expects preprocessed data (faster). If True, does preprocessing on-the-fly (slower but saves disk space)
+        use_weighted_sampler: If True, use WeightedRandomSampler on the training subset for class balance
     
     Returns:
         Tuple of (train_loader, val_loader, dataset_info) where:
@@ -1233,9 +1244,23 @@ def prepare_dataloaders(
     )
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
+    # Optional class-balanced sampling for training
+    sampler = None
+    if use_weighted_sampler:
+        train_labels = [targets[i] for i in train_idx]
+        class_counts = np.bincount(train_labels, minlength=full_dataset.num_classes)
+        class_weights = 1.0 / np.maximum(class_counts, 1)
+        sample_weights = [class_weights[label] for label in train_labels]
+        sampler = WeightedRandomSampler(
+            weights=sample_weights,
+            num_samples=len(sample_weights),
+            replacement=True,
+        )
+        print(f"[DataModule] Using WeightedRandomSampler with class weights: {class_weights.tolist()}")
+
     # Create DataLoaders
     train_loader = make_loader(
-        train_subset, batch_size=batch_size, shuffle=True, drop_last=True
+        train_subset, batch_size=batch_size, shuffle=True, drop_last=True, sampler=sampler
     )
     val_loader = make_loader(
         val_subset, batch_size=batch_size, shuffle=False, drop_last=False

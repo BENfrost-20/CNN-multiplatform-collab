@@ -478,6 +478,7 @@ def run_experiment(
         "grad_clip": 1.0,
         "use_ema": True,
         "ema_decay": 0.999,
+        "use_weighted_sampler": False,
     }
     if hyperparams_dict is None:
         hyperparams_dict = {}
@@ -523,6 +524,7 @@ def run_experiment(
     grad_clip = hyperparams.get("grad_clip", None)
     use_ema = hyperparams.get("use_ema", False)
     ema_decay = hyperparams.get("ema_decay", 0.999)
+    use_weighted_sampler = hyperparams.get("use_weighted_sampler", False)
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -565,6 +567,7 @@ def run_experiment(
         caccola_prob=caccola_prob,
         stain_normalization=stain_normalization,
         local=local,
+        use_weighted_sampler=use_weighted_sampler,
     )
 
     # =========================================================================
