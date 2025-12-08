@@ -1417,16 +1417,5 @@
         "img_0176.png",
         "img_0612.png"
     ],
-    "geometric_duplicates": [
-        [
-            "img_1059.png",
-            "img_0414.png",
-            "duplicate_resized"
-        ],
-        [
-            "img_1126.png",
-            "img_0766.png",
-            "flip_vertical"
-        ]
-    ]
+    "geometric_duplicates": []
 }
