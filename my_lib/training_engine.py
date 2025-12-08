@@ -457,7 +457,16 @@ def run_experiment(
     # =========================================================================
     # 3. Setup Training Components
     # =========================================================================
-    criterion = torch.nn.CrossEntropyLoss()
+    # Calculate class weights to handle imbalanced classes
+    # This ensures minority classes are weighted more heavily
+    from collections import Counter
+    class_counts = Counter(train_loader.dataset.targets)
+    num_classes = len(class_counts)
+    total_samples = sum(class_counts.values())
+    class_weights = torch.tensor([total_samples / (num_classes * class_counts[i]) for i in range(num_classes)], dtype=torch.float32).to(device)
+    
+    print(f"Class weights (for balancing): {class_weights.tolist()}")
+    criterion = torch.nn.CrossEntropyLoss(weight=class_weights)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
