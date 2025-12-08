@@ -391,20 +391,28 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
     
     try:
         # Extract final layer weights for CAM computation
-        # Works for ResNet18 and similar architectures
         fc_weights = None
         
-        if hasattr(model, 'backbone') and hasattr(model.backbone, 'fc'):
-            # ResNet18 wrapped model with backbone attribute
-            fc_layer = model.backbone.fc
-            if isinstance(fc_layer, torch.nn.Sequential):
-                fc_weights = fc_layer[-1].weight.data.cpu().numpy()  # Last linear layer
-            else:
-                fc_weights = fc_layer.weight.data.cpu().numpy()
+        if hasattr(model, 'backbone'):
+            backbone = model.backbone
+            # ResNet18 has 'fc' attribute
+            if hasattr(backbone, 'fc'):
+                fc_layer = backbone.fc
+                if isinstance(fc_layer, torch.nn.Sequential):
+                    fc_weights = fc_layer[-1].weight.data.cpu().numpy()
+                else:
+                    fc_weights = fc_layer.weight.data.cpu().numpy()
+            # EfficientNet from MONAI has '_fc' attribute
+            elif hasattr(backbone, '_fc'):
+                fc_layer = backbone._fc
+                if isinstance(fc_layer, torch.nn.Sequential):
+                    fc_weights = fc_layer[-1].weight.data.cpu().numpy()
+                else:
+                    fc_weights = fc_layer.weight.data.cpu().numpy()
         elif hasattr(model, 'classifier'):
             fc_layer = model.classifier
             if isinstance(fc_layer, torch.nn.Sequential):
-                fc_weights = fc_layer[-1].weight.data.cpu().numpy()  # Last linear layer
+                fc_weights = fc_layer[-1].weight.data.cpu().numpy()
             else:
                 fc_weights = fc_layer.weight.data.cpu().numpy()
         elif hasattr(model, 'fc'):
@@ -412,6 +420,9 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
         
         if fc_weights is None:
             print("Error: Could not find final classification layer")
+            print(f"Model structure: {type(model)}")
+            if hasattr(model, 'backbone'):
+                print(f"Backbone attributes: {[attr for attr in dir(model.backbone) if not attr.startswith('__')][:30]}")
             return
         
         # Forward pass to generate predictions and capture activations
