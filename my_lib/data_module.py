@@ -842,7 +842,7 @@ def get_train_transforms(
     Removed expensive operations: ElasticTransform, CLAHE, ISO noise, etc.
     
     Transform pipeline:
-    1. Resize: Scale to img_size x img_size (enforces consistency)
+    1. RandomResizedCrop: Crops 80-100% and resizes to img_size x img_size (eliminates padding, provides spatial jitter)
     2. [Optional] Stain normalization (only if local=True)
     3. Essential augmentations (flips, rotation, color, noise)
     4. Normalize: Standardize using ImageNet or custom mean/std
@@ -864,12 +864,16 @@ def get_train_transforms(
         std = [0.229, 0.224, 0.225]  # ImageNet defaults
 
     transforms_list = [
-        # Add spatial jitter via resize+random crop to avoid RandomResizedCrop size schema issues
-        A.Resize(height=img_size + 32, width=img_size + 32, interpolation=cv2.INTER_LINEAR),
-        A.RandomCrop(height=img_size, width=img_size),
+        # RandomResizedCrop: Crops a random portion and resizes to target size.
+        # This avoids padding and provides natural spatial augmentation.
+        # scale=(0.8, 1.0): Crops 80-100% of image, ensuring visible content
+        # ratio=(0.95, 1.05): Maintains near-square aspect ratio
+        A.RandomResizedCrop(height=img_size, width=img_size, scale=(0.8, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
     ]
     
     # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
+    # NOTE: Macenko/Reinhard work on the full image content (no padding issues)
+    #       RandomResizedCrop avoids padding entirely by cropping/resizing
     if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
 
