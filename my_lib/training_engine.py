@@ -1391,7 +1391,7 @@ def _save_top20_test_logits(
     device,
     top_k: int = 20,
     output_folder: str = "best_20_logits",
-    preproc_meta: dict | None = None,
+    preproc_meta: Optional[dict] = None,
 ):
     """
     Save test set logits if the model is among the top-K best models.
