@@ -722,8 +722,13 @@ def preprocess_dataset_gpu(
     else:
         raise ValueError(f"Unknown method: {method}")
     
-    # Get list of images
-    image_files = [f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))]
+    # Get list of images (skip masks)
+    image_files = [
+        f for f in os.listdir(input_dir)
+        if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))
+        and not f.lower().startswith('mask')
+        and '_mask' not in f.lower()
+    ]
     total_images = len(image_files)
     
     print(f"[GPU Preprocessing] Found {total_images} images to process")
@@ -889,8 +894,13 @@ def preprocess_dataset_multiprocessing(
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
     
-    # Get list of images
-    image_files = [f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))]
+    # Get list of images (skip masks)
+    image_files = [
+        f for f in os.listdir(input_dir)
+        if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))
+        and not f.lower().startswith('mask')
+        and '_mask' not in f.lower()
+    ]
     total_images = len(image_files)
     
     print(f"[CPU Preprocessing] Found {total_images} images to process")
