@@ -16,9 +16,28 @@ except (ImportError, AttributeError):
     TENSORBOARD_AVAILABLE = False
     SummaryWriter = None
 
+# TPU/XLA support
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    import torch_xla.distributed.parallel_loader as pl
+    XLA_AVAILABLE = True
+except ImportError:
+    XLA_AVAILABLE = False
+    xm = None
+    pl = None
+
 from my_lib.data_module import prepare_dataloaders
 from my_lib.model import ResNet18, EfficientNetBN
-from my_lib.utils import log_metrics_to_tensorboard
+from my_lib.utils import (
+    log_metrics_to_tensorboard,
+    get_device,
+    get_device_type,
+    is_xla_device,
+    supports_mixed_precision,
+    sync_device,
+    XLA_AVAILABLE as UTILS_XLA_AVAILABLE,
+)
 
 
 # =============================================================================
@@ -385,9 +404,12 @@ def train_one_epoch(
         if batch_idx % grad_accumulation_steps == 0:
             optimizer.zero_grad(set_to_none=True)
 
-        # Forward pass with mixed precision (if CUDA available)
+        # Forward pass with mixed precision (if CUDA available, disabled for TPU/XLA)
+        device_type = get_device_type(device)
+        use_amp = supports_mixed_precision(device)
         with torch.amp.autocast(
-            device_type=device.type, enabled=(device.type == "cuda")
+            device_type=device_type if device_type in ["cuda", "cpu"] else "cpu",
+            enabled=use_amp
         ):
             logits = model(inputs)
             if mixup_alpha > 0 or cutmix_alpha > 0:
@@ -474,9 +496,12 @@ def validate_one_epoch(model, val_loader, criterion, device):
             # Move data to device
             inputs, targets = inputs.to(device), targets.to(device)
 
-            # Forward pass with mixed precision (if CUDA available)
+            # Forward pass with mixed precision (if CUDA available, disabled for TPU/XLA)
+            device_type = get_device_type(device)
+            use_amp = supports_mixed_precision(device)
             with torch.amp.autocast(
-                device_type=device.type, enabled=(device.type == "cuda")
+                device_type=device_type if device_type in ["cuda", "cpu"] else "cpu",
+                enabled=use_amp
             ):
                 logits = model(inputs)
                 loss = criterion(logits, targets)
@@ -755,11 +780,9 @@ def train_two_phase(hyperparams_dict, model_params_dict):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
+    
+    # Use centralized device selection (TPU > CUDA > MPS > CPU)
+    device = get_device(verbose=True)
 
     train_loader, val_loader, dataset_info = prepare_dataloaders(
         data_dir=data_dir,
@@ -805,7 +828,7 @@ def train_two_phase(hyperparams_dict, model_params_dict):
         lr=lr,
         weight_decay=weight_decay,
     )
-    scaler1 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+    scaler1 = torch.amp.GradScaler(enabled=supports_mixed_precision(device))
     
     # Build criterion for phase 1 using build_criterion
     num_classes = model_params.get("num_classes", 4)
@@ -859,7 +882,7 @@ def train_two_phase(hyperparams_dict, model_params_dict):
         lr=lr,
         weight_decay=weight_decay,
     )
-    scaler2 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+    scaler2 = torch.amp.GradScaler(enabled=supports_mixed_precision(device))
     
     # Build criterion for phase 2 using build_criterion
     criterion2 = build_criterion(
@@ -1087,18 +1110,12 @@ def run_experiment(
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-        # Device setup
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"Using device: {device}")
-        torch.cuda.empty_cache()
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
-    else:
-        device = torch.device("cpu")
-        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
-        # Create models directory
-        os.makedirs("models", exist_ok=True)
+    
+    # Use centralized device selection (TPU > CUDA > MPS > CPU)
+    device = get_device(verbose=True)
+    
+    # Create models directory
+    os.makedirs("models", exist_ok=True)
 
     # =========================================================================
     # 1. Load Data
@@ -1199,7 +1216,7 @@ def run_experiment(
         lr=lr,
         weight_decay=weight_decay,
     )
-    scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
+    scaler = torch.amp.GradScaler(enabled=supports_mixed_precision(device))
 
     # LR scheduler: support for cosine restart or standard cosine
     scheduler_type = hyperparams.get("scheduler", "cosine")
@@ -1500,7 +1517,12 @@ def _save_top20_test_logits(
         with torch.no_grad():
             for inputs in test_loader:
                 inputs = inputs.to(device)
-                with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                device_type = get_device_type(device)
+                use_amp = supports_mixed_precision(device)
+                with torch.amp.autocast(
+                    device_type=device_type if device_type in ["cuda", "cpu"] else "cpu",
+                    enabled=use_amp
+                ):
                     logits = model(inputs)
                 all_logits.append(logits.cpu().numpy())
         
@@ -1753,23 +1775,9 @@ def run_inference(
     print("=" * 60)
 
     # =========================================================================
-    # 1. Setup Device
+    # 1. Setup Device (TPU > CUDA > MPS > CPU)
     # =========================================================================
-    # Controlla se MPS è disponibile (per Apple Silicon M1/M2/M3)
-    if torch.backends.mps.is_available():
-        device = torch.device("mps")
-        print("MPS (GPU Apple Silicon) è disponibile. I tensori useranno la GPU.")
-    # Alternativa per GPU CUDA/AMD su Intel Mac più vecchi
-    elif torch.cuda.is_available():
-        device = torch.device("cuda")
-        print("CUDA è disponibile. I tensori useranno la GPU.")
-        torch.cuda.empty_cache()
-        gc.collect()
-        print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
-    else:
-        device = torch.device("cpu")
-        print("Nessuna GPU disponibile. I tensori useranno la CPU.")
-
+    device = get_device(verbose=True)
 
     # =========================================================================
     # 2. Load Model from Checkpoint
@@ -1777,7 +1785,7 @@ def run_inference(
     print(f"\nLoading model from: {checkpoint_path}")
     
     # Load checkpoint to determine model type and preprocessing metadata
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device if not is_xla_device(device) else 'cpu')
     model_config = checkpoint.get("config", {})
     model_type = model_config.get("model_name", "resnet18").lower()
     stats = checkpoint.get("stats", {})
@@ -1885,12 +1893,18 @@ def run_inference(
         for batch_idx, (images, filenames) in enumerate(test_loader):
             images = images.to(device)
 
-            # Forward pass (disable autocast for MPS)
-            if device.type == "cuda":
+            # Forward pass with mixed precision (only for CUDA, disabled for TPU/MPS)
+            device_type = get_device_type(device)
+            use_amp = supports_mixed_precision(device)
+            if use_amp:
                 with torch.amp.autocast(device_type="cuda"):
                     logits = model(images)
             else:
                 logits = model(images)
+            
+            # Sync for TPU/XLA
+            if is_xla_device(device):
+                sync_device(device)
 
             # Get predictions
             predictions = logits.argmax(dim=1).cpu().numpy()

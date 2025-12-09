@@ -2,6 +2,7 @@
 
 
 import base64
+import gc
 import hashlib
 import os
 import random
@@ -10,6 +11,160 @@ import cv2
 import numpy as np
 import torch
 from cryptography.fernet import Fernet
+
+
+# =============================================================================
+# TPU Detection and XLA Support
+# =============================================================================
+
+# Try to import torch_xla for TPU support
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    XLA_AVAILABLE = True
+except ImportError:
+    XLA_AVAILABLE = False
+    xm = None
+
+
+def is_tpu_available() -> bool:
+    """
+    Check if TPU is available via torch_xla.
+    
+    Returns:
+        bool: True if TPU/XLA is available and functional, False otherwise.
+    """
+    if not XLA_AVAILABLE:
+        return False
+    try:
+        # Try to get an XLA device - this will fail if no TPU is present
+        device = xm.xla_device()
+        return device is not None
+    except Exception:
+        return False
+
+
+def get_device(verbose: bool = True) -> torch.device:
+    """
+    Automatically detect and return the best available compute device.
+    
+    Priority order:
+    1. TPU (via torch_xla) - Google Cloud TPUs
+    2. CUDA GPU - NVIDIA GPUs
+    3. MPS - Apple Silicon GPUs (M1/M2/M3)
+    4. CPU - Fallback
+    
+    Args:
+        verbose: If True, print information about the selected device.
+    
+    Returns:
+        torch.device: The best available device for computation.
+    
+    Example:
+        device = get_device()
+        model = model.to(device)
+        tensor = tensor.to(device)
+    """
+    # 1. Check for TPU (Google Cloud TPU via torch_xla)
+    if is_tpu_available():
+        device = xm.xla_device()
+        if verbose:
+            print(f"TPU is available. Using XLA device: {device}")
+        return device
+    
+    # 2. Check for CUDA (NVIDIA GPU)
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        if verbose:
+            torch.cuda.empty_cache()
+            gc.collect()
+            print(f"CUDA is available. Using GPU: {torch.cuda.get_device_name(0)}")
+            print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
+        return device
+    
+    # 3. Check for MPS (Apple Silicon GPU)
+    if torch.backends.mps.is_available():
+        device = torch.device("mps")
+        if verbose:
+            print("MPS (Apple Silicon GPU) is available. Using GPU.")
+        return device
+    
+    # 4. Fallback to CPU
+    device = torch.device("cpu")
+    if verbose:
+        print("No GPU available. Using CPU.")
+    return device
+
+
+def get_device_type(device: torch.device) -> str:
+    """
+    Get the device type string for use with torch.amp.autocast and GradScaler.
+    
+    TPU/XLA uses 'xla', CUDA uses 'cuda', others use 'cpu'.
+    
+    Args:
+        device: The torch device object.
+    
+    Returns:
+        str: Device type string ('xla', 'cuda', 'mps', or 'cpu').
+    """
+    if hasattr(device, 'type'):
+        device_type = device.type
+    else:
+        # XLA devices may not have .type attribute in the same way
+        device_str = str(device).lower()
+        if 'xla' in device_str or 'tpu' in device_str:
+            return 'xla'
+        return 'cpu'
+    
+    return device_type
+
+
+def is_xla_device(device: torch.device) -> bool:
+    """
+    Check if the given device is an XLA/TPU device.
+    
+    Args:
+        device: The torch device to check.
+    
+    Returns:
+        bool: True if device is XLA/TPU, False otherwise.
+    """
+    device_str = str(device).lower()
+    return 'xla' in device_str or 'tpu' in device_str
+
+
+def supports_mixed_precision(device: torch.device) -> bool:
+    """
+    Check if the device supports mixed precision training (AMP).
+    
+    Args:
+        device: The torch device to check.
+    
+    Returns:
+        bool: True if device supports AMP, False otherwise.
+    """
+    device_type = get_device_type(device)
+    # Mixed precision is well-supported on CUDA
+    # TPU has its own bfloat16 support via XLA
+    # MPS has limited AMP support
+    return device_type == "cuda"
+
+
+def sync_device(device: torch.device):
+    """
+    Synchronize the device to ensure all operations are complete.
+    
+    For TPU, this calls xm.mark_step(). For CUDA, this calls cuda.synchronize().
+    For CPU/MPS, this is a no-op.
+    
+    Args:
+        device: The torch device to synchronize.
+    """
+    if is_xla_device(device) and XLA_AVAILABLE:
+        xm.mark_step()
+    elif torch.cuda.is_available() and get_device_type(device) == "cuda":
+        torch.cuda.synchronize()
 
 
 def set_global_seed(seed: int):
@@ -21,6 +176,7 @@ def set_global_seed(seed: int):
     - NumPy's random number generator
     - PyTorch CPU operations
     - PyTorch GPU operations (CUDA)
+    - PyTorch TPU operations (XLA)
     - Python's hash function
     - CUDA backend determinism
     
@@ -47,6 +203,12 @@ def set_global_seed(seed: int):
     # Set seed for PyTorch on GPU if available
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    # Set seed for TPU/XLA if available
+    if XLA_AVAILABLE:
+        try:
+            xm.set_rng_state(seed)
+        except Exception:
+            pass  # XLA seed setting may not always work
     # Set seed for Python hash collisions (for hash-based operations)
     os.environ["PYTHONHASHSEED"] = str(seed)
     # Ensure determinism for CUDA operations

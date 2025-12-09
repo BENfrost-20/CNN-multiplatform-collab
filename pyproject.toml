@@ -23,6 +23,12 @@ dependencies = [
     "tqdm>=4.67.1",
 ]
 
+[project.optional-dependencies]
+# TPU support via torch_xla (install with: pip install my_lib[tpu])
+tpu = [
+    "torch_xla>=2.0.0",
+]
+
 [build-system]
 requires = ["setuptools>=61.0.0"]
 build-backend = "setuptools.build_meta"

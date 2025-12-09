@@ -335,7 +335,7 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
         target_class: Optional specific class to visualize CAM for.
                      If None, uses predicted class for each image
         img_size: Size of processed images (default: 384)
-        device: Device to run model on ('cpu' or 'cuda')
+        device: Device to run model on ('cpu', 'cuda', 'mps', or 'xla' for TPU)
         num_images: Number of images to visualize (default: 5)
     
     Returns:
@@ -348,7 +348,7 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
             images_tensor=preprocessed_batch,
             original_images=original_batch,
             idx_to_label={0: 'HER2(+)', 1: 'Luminal A', 2: 'Luminal B', 3: 'Triple negative'},
-            device='cuda',
+            device='cuda',  # or 'mps', 'xla', 'cpu'
             num_images=5
         )
     """
