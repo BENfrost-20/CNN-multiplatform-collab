@@ -1920,10 +1920,17 @@ def prepare_dataloaders(
         preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
         preprocessed_labels_path = os.path.join(preprocessed_dir, "train_labels.csv")
 
+        # Check if data is ALREADY preprocessed (either from explicit preprocessing cell or run_full_preprocessing)
+        # We check: train_data/ exists, labels.csv exists, and has sufficient images
+        image_count = 0
+        if os.path.exists(preprocessed_train_path):
+            image_count = len([f for f in os.listdir(preprocessed_train_path) 
+                             if f.lower().endswith(('.jpg', '.png', '.jpeg', '.tiff', '.bmp'))])
+        
         preprocessing_exists = (
             os.path.exists(preprocessed_train_path)
             and os.path.exists(preprocessed_labels_path)
-            and len(os.listdir(preprocessed_train_path)) > 0
+            and image_count > 0
         )
 
         if not preprocessing_exists:
@@ -1945,7 +1952,7 @@ def prepare_dataloaders(
             print("✓ Preprocessing complete! Future runs will be much faster.\n")
         else:
             print(f"[DataModule] ✓ Using existing preprocessed data from: {preprocessed_dir}")
-            print(f"[DataModule]   (Found {len(os.listdir(preprocessed_train_path))} images)")
+            print(f"[DataModule]   (Found {image_count} images in train_data/)")
 
         # Update paths to use preprocessed data; disable on-the-fly stain normalization
         data_dir = preprocessed_dir
