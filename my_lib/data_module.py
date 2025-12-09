@@ -1025,6 +1025,7 @@ class TiledImageDataset(Dataset):
         training: bool = True,
         augment_prob: float = 0.8,
         enable_augmentation: bool = True,
+        preload_in_memory: bool = False,
     ):
         """
         Args:
@@ -1033,11 +1034,13 @@ class TiledImageDataset(Dataset):
             training: If True, apply aggressive augmentation during __getitem__
             augment_prob: Probability of applying augmentation (default 0.8)
             enable_augmentation: If False, disable all augmentation even if training=True (default True)
+            preload_in_memory: If True, load all data into RAM at initialization (faster but memory intensive)
         """
         self.data_dir = data_dir
         self.training = training
         self.augment_prob = augment_prob
         self.enable_augmentation = enable_augmentation
+        self.preload_in_memory = preload_in_memory
 
         # Load labels
         labels_df = pd.read_csv(labels_csv)
@@ -1080,6 +1083,8 @@ class TiledImageDataset(Dataset):
 
         # Build samples list (only files that exist)
         self.samples = []
+        self.preloaded_data = []  # Will store (tiles, roi_densities) tuples if preloading
+
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
             # Convert to .pt filename
@@ -1089,25 +1094,54 @@ class TiledImageDataset(Dataset):
                 label_idx = self.label_to_idx[row["label"]]
                 self.samples.append((pt_path, label_idx))
 
+        # Preload all data into memory if requested
+        if self.preload_in_memory:
+            print(f"Preloading {len(self.samples)} samples into memory...")
+            for i, (pt_path, _) in enumerate(self.samples):
+                data = torch.load(pt_path)
+
+                # Handle both old format (tensor) and new format (dict with ROI metadata)
+                if isinstance(data, dict):
+                    tiles = data["tiles"]
+                    roi_densities = data.get("roi_densities", [0.0] * tiles.shape[0])
+                else:
+                    tiles = data
+                    roi_densities = [0.0] * tiles.shape[0]
+
+                self.preloaded_data.append((tiles, roi_densities))
+
+                if (i + 1) % 100 == 0:
+                    print(f"  Loaded {i + 1}/{len(self.samples)} samples")
+
+            print(f"✓ All {len(self.samples)} samples preloaded into memory")
+
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        pt_path, label = self.samples[idx]
+        _, label = self.samples[idx]
 
-        # Load pre-computed tiles (already normalized)
-        data = torch.load(pt_path)
-
-        # Handle both old format (tensor) and new format (dict with ROI metadata)
-        if isinstance(data, dict):
-            tiles = data["tiles"]  # Shape: (N_tiles, 3, H, W)
-            roi_densities = data.get(
-                "roi_densities", [0.0] * tiles.shape[0]
-            )  # Default to 0.0 if missing
+        # Load tiles and ROI densities (from memory or disk)
+        if self.preload_in_memory:
+            # Data already in memory - just retrieve it
+            tiles, roi_densities = self.preloaded_data[idx]
+            # Clone to avoid modifying cached data during augmentation
+            tiles = tiles.clone()
         else:
-            # Backward compatibility: old format is just the tensor
-            tiles = data
-            roi_densities = [0.0] * tiles.shape[0]  # No ROI info in old format
+            # Load from disk
+            pt_path = self.samples[idx][0]
+            data = torch.load(pt_path)
+
+            # Handle both old format (tensor) and new format (dict with ROI metadata)
+            if isinstance(data, dict):
+                tiles = data["tiles"]  # Shape: (N_tiles, 3, H, W)
+                roi_densities = data.get(
+                    "roi_densities", [0.0] * tiles.shape[0]
+                )  # Default to 0.0 if missing
+            else:
+                # Backward compatibility: old format is just the tensor
+                tiles = data
+                roi_densities = [0.0] * tiles.shape[0]  # No ROI info in old format
 
         # Apply aggressive augmentation during training
         if (
@@ -1351,6 +1385,7 @@ def prepare_tiled_dataloaders(
     val_split: float = 0.2,
     augment_prob: float = 0.8,
     enable_augmentation: bool = True,
+    preload_in_memory: bool = False,
     seed: int = 42,
 ):
     """
@@ -1368,6 +1403,7 @@ def prepare_tiled_dataloaders(
         val_split: Fraction of data to use for validation
         augment_prob: Probability of applying augmentation to training samples (default 0.8)
         enable_augmentation: If False, disable all augmentation even for training (default True)
+        preload_in_memory: If True, load all data into RAM at initialization (faster, requires 16GB+ GPU)
         seed: Random seed for reproducibility
 
     Returns:
@@ -1384,6 +1420,7 @@ def prepare_tiled_dataloaders(
         training=True,
         augment_prob=augment_prob,
         enable_augmentation=enable_augmentation,
+        preload_in_memory=preload_in_memory,
     )
 
     val_dataset = TiledImageDataset(
@@ -1391,6 +1428,7 @@ def prepare_tiled_dataloaders(
         labels_csv=labels_csv,
         training=False,  # No augmentation for validation
         enable_augmentation=False,
+        preload_in_memory=preload_in_memory,
     )
 
     # Stratified split using indices from train_dataset
@@ -1404,7 +1442,8 @@ def prepare_tiled_dataloaders(
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
     # Create DataLoaders with custom collate function
-    num_workers = max(2, min(4, os.cpu_count() or 2))
+    # Note: num_workers should be 0 when preloading in memory to avoid multiprocessing overhead
+    num_workers = 0 if preload_in_memory else max(2, min(4, os.cpu_count() or 2))
 
     train_loader = DataLoader(
         train_subset,
@@ -1434,6 +1473,7 @@ def prepare_tiled_dataloaders(
         "augmentation": "enabled"
         if (enable_augmentation and augment_prob > 0)
         else "disabled",
+        "preloaded": preload_in_memory,
     }
 
     return train_loader, val_loader, dataset_info
