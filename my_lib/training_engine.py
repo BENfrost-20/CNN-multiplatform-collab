@@ -651,10 +651,14 @@ def fit(
             )
         else:
             print(f"Warning: Best model file not found at {best_model_path}. Using final model.")
-
-    # If EMA was used, ensure returned model carries EMA weights
-    if use_ema and ema_model is not None:
-        model.load_state_dict(ema_model.state_dict())
+            # Only use EMA weights if we couldn't restore best weights
+            # (EMA at current epoch, which may not be the best)
+            if use_ema and ema_model is not None:
+                model.load_state_dict(ema_model.state_dict())
+    else:
+        # No early stopping / restore - use EMA weights if available
+        if use_ema and ema_model is not None:
+            model.load_state_dict(ema_model.state_dict())
 
     # Close TensorBoard writer
     if writer is not None:
@@ -931,6 +935,16 @@ def train_two_phase(hyperparams_dict, model_params_dict):
     history = {k: history1[k] + history2[k] for k in history1}
     best_val_f1 = max(history["val_f1"])
     best_epoch = history["val_f1"].index(best_val_f1) + 1
+    
+    # Copy the phase2 best weights to the expected _best.pt path for consistency
+    # This ensures confusion matrix and other evaluation code can find the best weights
+    phase2_best_path = f"models/{experiment_name}_phase2_best.pt"
+    best_path = f"models/{experiment_name}_best.pt"
+    if os.path.exists(phase2_best_path):
+        import shutil
+        shutil.copy(phase2_best_path, best_path)
+        print(f"Best weights copied to: {best_path}")
+    
     # Save final checkpoint
     checkpoint_path = f"models/{experiment_name}_checkpoint.pt"
     model.save_checkpoint(
