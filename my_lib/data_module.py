@@ -103,10 +103,9 @@ class MacenkoNormalizerGPU:
             else:
                 device = torch.device("cpu")
         
-        # TPU/XLA doesn't support SVD and lstsq - fall back to CPU
-        if _is_xla_device(device):
-            print("[MacenkoNormalizerGPU] TPU detected - using CPU for Macenko (SVD not supported on XLA)")
-            device = torch.device("cpu")
+        # Allow XLA/TPU devices to be used if provided. We'll try operations on
+        # the given device and fall back to CPU per-image if an XLA-incompatible
+        # operation raises an exception.
         
         self.device = device
         
@@ -222,7 +221,20 @@ class MacenkoNormalizerGPU:
             return result
             
         except Exception:
-            return img
+            # If something fails on this device (e.g., XLA doesn't support
+            # a particular linear algebra op), fall back to the robust
+            # numpy CPU implementation for this single image and return
+            # the converted tensor. This allows preprocessing to still run
+            # in mixed environments where TPU may be available for other ops.
+            try:
+                # Convert tensor to uint8 HWC numpy
+                img_np = (img.permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
+                cpu_norm = MacenkoNormalizer()
+                out_np = cpu_norm.normalize(img_np)
+                out_t = torch.tensor(out_np.astype(np.float32) / 255.0).permute(2, 0, 1).to(self.device)
+                return out_t
+            except Exception:
+                return img
     
     def normalize(self, img: np.ndarray, luminosity_threshold=0.8) -> np.ndarray:
         """
@@ -266,10 +278,9 @@ class ReinhardNormalizerGPU:
             else:
                 device = torch.device("cpu")
         
-        # TPU/XLA may have issues with linalg.inv - fall back to CPU
-        if _is_xla_device(device):
-            print("[ReinhardNormalizerGPU] TPU detected - using CPU for Reinhard (linalg.inv not supported on XLA)")
-            device = torch.device("cpu")
+        # Allow XLA/TPU devices to be used if provided. We'll try operations on
+        # the given device and fall back to CPU per-batch if an XLA-incompatible
+        # operation raises an exception.
         
         self.device = device
         
@@ -361,27 +372,39 @@ class ReinhardNormalizerGPU:
             Normalized images (B, C, H, W)
         """
         images = images.to(self.device)
-        
-        # Convert to LAB
-        lab = self._rgb_to_lab(images)
-        
-        # Calculate per-image statistics
-        # Shape: (B, C, 1, 1)
-        img_means = lab.mean(dim=(2, 3), keepdim=True)
-        img_stds = lab.std(dim=(2, 3), keepdim=True)
-        img_stds = torch.where(img_stds == 0, torch.ones_like(img_stds), img_stds)
-        
-        # Normalize to target statistics
-        target_means = self.target_means.view(1, 3, 1, 1)
-        target_stds = self.target_stds.view(1, 3, 1, 1)
-        
-        lab_normalized = (lab - img_means) / img_stds
-        lab_normalized = lab_normalized * target_stds + target_means
-        
-        # Convert back to RGB
-        rgb_normalized = self._lab_to_rgb(lab_normalized)
-        
-        return rgb_normalized
+
+        try:
+            # Convert to LAB
+            lab = self._rgb_to_lab(images)
+
+            # Calculate per-image statistics
+            # Shape: (B, C, 1, 1)
+            img_means = lab.mean(dim=(2, 3), keepdim=True)
+            img_stds = lab.std(dim=(2, 3), keepdim=True)
+            img_stds = torch.where(img_stds == 0, torch.ones_like(img_stds), img_stds)
+
+            # Normalize to target statistics
+            target_means = self.target_means.view(1, 3, 1, 1)
+            target_stds = self.target_stds.view(1, 3, 1, 1)
+
+            lab_normalized = (lab - img_means) / img_stds
+            lab_normalized = lab_normalized * target_stds + target_means
+
+            # Convert back to RGB
+            rgb_normalized = self._lab_to_rgb(lab_normalized)
+
+            return rgb_normalized
+        except Exception:
+            # Fall back to CPU numpy implementation for the whole batch
+            try:
+                imgs_np = (images.permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
+                cpu_norm = ReinhardNormalizer()
+                out_list = [cpu_norm.normalize(img) for img in imgs_np]
+                out_np = np.stack(out_list, axis=0).astype(np.float32) / 255.0
+                out_t = torch.tensor(out_np).permute(0, 3, 1, 2).to(self.device)
+                return out_t
+            except Exception:
+                return images
     
     def normalize(self, img: np.ndarray) -> np.ndarray:
         """
