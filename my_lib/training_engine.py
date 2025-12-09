@@ -1113,6 +1113,9 @@ def run_experiment(
         use_weighted_sampler=use_weighted_sampler,
         persist_preprocessed=hyperparams.get("persist_preprocessed", False),
     )
+    
+    # Store validation loader in dataset_info for later use (e.g., confusion matrix)
+    dataset_info['val_loader'] = val_loader
 
     # =========================================================================
     # 2. Create Model
