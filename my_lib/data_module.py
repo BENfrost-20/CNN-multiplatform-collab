@@ -16,46 +16,8 @@ from tqdm import tqdm
 
 
 # =============================================================================
-# Utility Functions for Border Detection
+# Utility Functions
 # =============================================================================
-
-def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_threshold=1e-3):
-    """
-    Detect residual uniform borders in a tensor image [C,H,W].
-    
-    Checks the four outer bands (top, bottom, left, right) and computes their
-    per-channel standard deviation. If any edge band has std < std_threshold,
-    logs a warning.
-    
-    This is useful for debugging: call only when DEBUG_BORDERS=1 is set.
-    
-    Args:
-        image_tensor: Tensor of shape [C, H, W], values in [0, 1] or [0, 255]
-        sample_idx: Optional sample index for logging
-        edge_width: Width of edge band to check (pixels)
-        std_threshold: If std < this, consider edge uniform
-    """
-    if os.getenv("DEBUG_BORDERS", "0") != "1":
-        return  # Skip if not debugging
-    
-    if image_tensor.ndim != 3:
-        return
-    
-    c, h, w = image_tensor.shape
-    
-    # Check all four edges
-    edges = {
-        "top": image_tensor[:, :edge_width, :],
-        "bottom": image_tensor[:, -edge_width:, :],
-        "left": image_tensor[:, :, :edge_width],
-        "right": image_tensor[:, :, -edge_width:],
-    }
-    
-    for edge_name, edge_band in edges.items():
-        edge_std = edge_band.std()
-        if edge_std < std_threshold:
-            idx_str = f" {sample_idx}" if sample_idx is not None else ""
-            print(f"[DataModule] Warning: uniform {edge_name} edge detected in sample{idx_str} (std={edge_std:.6f})")
 
 
 # =============================================================================
@@ -72,12 +34,7 @@ except ImportError:
     xm = None
 
 
-def _is_xla_device(device) -> bool:
-    """Check if device is TPU/XLA."""
-    if device is None:
-        return False
-    device_str = str(device).lower()
-    return 'xla' in device_str or 'tpu' in device_str
+
 
 
 class MacenkoNormalizerGPU:
@@ -92,7 +49,7 @@ class MacenkoNormalizerGPU:
     def __init__(self, device=None, target_stains=None):
         """
         Args:
-            device: torch.device (cuda, mps, or cpu). TPU falls back to CPU.
+            device: torch.device (cuda, mps, or cpu)
             target_stains: Target stain vectors (2x3 matrix)
         """
         if device is None:
@@ -102,10 +59,6 @@ class MacenkoNormalizerGPU:
                 device = torch.device("mps")
             else:
                 device = torch.device("cpu")
-        
-        # Allow XLA/TPU devices to be used if provided. We'll try operations on
-        # the given device and fall back to CPU per-image if an XLA-incompatible
-        # operation raises an exception.
         
         self.device = device
         
@@ -221,20 +174,8 @@ class MacenkoNormalizerGPU:
             return result
             
         except Exception:
-            # If something fails on this device (e.g., XLA doesn't support
-            # a particular linear algebra op), fall back to the robust
-            # numpy CPU implementation for this single image and return
-            # the converted tensor. This allows preprocessing to still run
-            # in mixed environments where TPU may be available for other ops.
-            try:
-                # Convert tensor to uint8 HWC numpy
-                img_np = (img.permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
-                cpu_norm = MacenkoNormalizer()
-                out_np = cpu_norm.normalize(img_np)
-                out_t = torch.tensor(out_np.astype(np.float32) / 255.0).permute(2, 0, 1).to(self.device)
-                return out_t
-            except Exception:
-                return img
+            # Fallback to original image if normalization fails
+            return img
     
     def normalize(self, img: np.ndarray, luminosity_threshold=0.8) -> np.ndarray:
         """
@@ -266,7 +207,7 @@ class ReinhardNormalizerGPU:
     def __init__(self, device=None, target_means=None, target_stds=None):
         """
         Args:
-            device: torch.device (cuda, mps, or cpu). TPU falls back to CPU.
+            device: torch.device (cuda, mps, or cpu)
             target_means: Target LAB means [L, A, B]
             target_stds: Target LAB stds [L, A, B]
         """
@@ -277,10 +218,6 @@ class ReinhardNormalizerGPU:
                 device = torch.device("mps")
             else:
                 device = torch.device("cpu")
-        
-        # Allow XLA/TPU devices to be used if provided. We'll try operations on
-        # the given device and fall back to CPU per-batch if an XLA-incompatible
-        # operation raises an exception.
         
         self.device = device
         
@@ -1333,10 +1270,6 @@ class FilteredImageDataset(Dataset):
         if self.transform:
             transformed = self.transform(image=image)
             image = transformed["image"]
-        
-        # Debug: check for residual uniform borders (only if DEBUG_BORDERS=1)
-        if isinstance(image, torch.Tensor):
-            debug_edge_uniformity(image, sample_idx=idx)
 
         return image, label
 

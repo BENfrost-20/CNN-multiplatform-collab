@@ -123,23 +123,6 @@ class FocalLoss(nn.Module):
         return loss
 
 
-def make_class_weights(counts):
-    """
-    Compute inverse-frequency class weights from class counts.
-    
-    Weights are normalized so that their mean equals 1.0.
-    
-    Args:
-        counts: Number of samples per class (list, array, or tensor).
-    
-    Returns:
-        torch.Tensor: Per-class weights with mean = 1.0.
-    """
-    weights = 1.0 / torch.tensor(counts, dtype=torch.float)
-    weights = weights / weights.mean()
-    return weights
-
-
 def make_class_weights_from_counts(class_counts: Sequence[int]) -> torch.Tensor:
     """
     Compute inverse-frequency class weights from class counts.
@@ -629,9 +612,10 @@ def fit(
 
         # Write metrics to TensorBoard for visualization
         if writer is not None:
-            log_metrics_to_tensorboard(
-                writer, epoch, train_loss, train_f1, val_loss, val_f1, model
-            )
+            train_metrics = {'loss': train_loss, 'f1': train_f1}
+            val_metrics = {'loss': val_loss, 'f1': val_f1}
+            log_metrics_to_tensorboard(writer, train_metrics, epoch, tag='train', model=model)
+            log_metrics_to_tensorboard(writer, val_metrics, epoch, tag='val')
 
         # Print progress every N epochs or on first epoch
         if verbose > 0:
@@ -668,9 +652,15 @@ def fit(
     if restore_best_weights and patience > 0:
         best_model_path = "models/" + experiment_name + "_best.pt"
         if os.path.exists(best_model_path):
-            model.load_state_dict(
-                torch.load(best_model_path, weights_only=True)
-            )
+            try:
+                model.load_state_dict(
+                    torch.load(best_model_path, map_location=device, weights_only=True)
+                )
+            except TypeError:
+                # Fallback for older PyTorch versions without weights_only
+                model.load_state_dict(
+                    torch.load(best_model_path, map_location=device)
+                )
             print(
                 f"Best model restored from epoch {best_epoch} with {evaluation_metric} {best_metric:.4f}"
             )
@@ -1785,7 +1775,12 @@ def run_inference(
     print(f"\nLoading model from: {checkpoint_path}")
     
     # Load checkpoint to determine model type and preprocessing metadata
-    checkpoint = torch.load(checkpoint_path, map_location=device if not is_xla_device(device) else 'cpu')
+    # Try with weights_only=False for full checkpoint support
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location=device if not is_xla_device(device) else 'cpu', weights_only=False)
+    except TypeError:
+        # Fallback for older PyTorch versions
+        checkpoint = torch.load(checkpoint_path, map_location=device if not is_xla_device(device) else 'cpu')
     model_config = checkpoint.get("config", {})
     model_type = model_config.get("model_name", "resnet18").lower()
     stats = checkpoint.get("stats", {})
