@@ -1236,8 +1236,13 @@ class FilteredImageDataset(Dataset):
 
         # Build filtered samples list
         self.samples = []
+        skipped_masks = 0
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
+            filename_lower = filename.lower()
+            if "_mask" in filename_lower or filename_lower.startswith("mask"):
+                skipped_masks += 1
+                continue
             if filename not in exclude_set:
                 img_path = os.path.join(data_dir, filename)
                 if os.path.exists(img_path):
@@ -1248,6 +1253,8 @@ class FilteredImageDataset(Dataset):
             f"Dataset created with {len(self.samples)} samples ({self.num_classes} classes)"
         )
         print(f"Classes: {self.label_to_idx}")
+        if skipped_masks:
+            print(f"Skipped {skipped_masks} mask files (not used for training)")
 
     def __len__(self):
         """Returns the total number of samples in the dataset."""

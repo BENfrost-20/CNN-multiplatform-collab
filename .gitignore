@@ -4,6 +4,7 @@ AN2DL-I-Fantastici-4-Part-2
 .vscode/
 my_lib.egg-info/
 data/*
+data_preprocessed/*
 *.pyc
 dataset_grids
 dataloader*.png
