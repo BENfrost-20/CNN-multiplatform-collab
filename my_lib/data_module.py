@@ -730,8 +730,13 @@ def preprocess_dataset_gpu(
         and '_mask' not in f.lower()
     ]
     total_images = len(image_files)
+    skipped_masks = len([
+        f for f in os.listdir(input_dir)
+        if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))
+        and (f.lower().startswith('mask') or '_mask' in f.lower())
+    ])
     
-    print(f"[GPU Preprocessing] Found {total_images} images to process")
+    print(f"[GPU Preprocessing] Found {total_images} images to process ({skipped_masks} masks skipped)")
     
     # Process in batches
     processed = 0
@@ -803,7 +808,7 @@ def preprocess_dataset_gpu(
                 except Exception as e2:
                     print(f"Warning: Could not process {fname}: {e2}")
     
-    print(f"[GPU Preprocessing] ✓ Processed {processed}/{total_images} images")
+    print(f"[GPU Preprocessing] ✓ Processed {processed}/{total_images} images ({skipped_masks} masks skipped)")
     print(f"[GPU Preprocessing] Output saved to: {output_dir}")
     
     return processed
@@ -819,14 +824,15 @@ def _process_single_image_worker(args):
         args: Tuple of (fname, input_dir, output_dir, img_size, method)
         
     Returns:
-        Tuple of (fname, success, error_message)
+        Tuple of (fname, success_or_skip, error_message)
+        where success_or_skip is True (success), False (error), or 'skipped' (mask file)
     """
     fname, input_dir, output_dir, img_size, method = args
     
     # Skip mask images
     fname_lower = fname.lower()
     if fname_lower.startswith('mask') or '_mask' in fname_lower:
-        return (fname, False, "Skipped mask file")
+        return (fname, 'skipped', None)
     
     try:
         # Create normalizer in worker process
@@ -908,8 +914,13 @@ def preprocess_dataset_multiprocessing(
         and '_mask' not in f.lower()
     ]
     total_images = len(image_files)
+    skipped_masks = len([
+        f for f in os.listdir(input_dir)
+        if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))
+        and (f.lower().startswith('mask') or '_mask' in f.lower())
+    ])
     
-    print(f"[CPU Preprocessing] Found {total_images} images to process")
+    print(f"[CPU Preprocessing] Found {total_images} images to process ({skipped_masks} masks skipped)")
     
     # Validate method
     if method not in ('macenko', 'reinhard'):
@@ -925,6 +936,7 @@ def preprocess_dataset_multiprocessing(
     # Process in parallel using module-level worker function
     processed = 0
     failed = 0
+    skipped_masks = 0
     with Pool(num_workers) as pool:
         results = list(tqdm(
             pool.imap(_process_single_image_worker, worker_args),
@@ -932,15 +944,17 @@ def preprocess_dataset_multiprocessing(
             desc="Processing images"
         ))
     
-    for fname, success, error in results:
-        if success:
+    for fname, status, error in results:
+        if status == 'skipped':
+            skipped_masks += 1
+        elif status is True:
             processed += 1
         else:
             failed += 1
             if error:
                 print(f"Warning: Failed to process {fname}: {error}")
     
-    print(f"[CPU Preprocessing] ✓ Processed {processed}/{total_images} images ({failed} failed)")
+    print(f"[CPU Preprocessing] ✓ Processed {processed}/{total_images - skipped_masks} images ({skipped_masks} masks skipped, {failed} failed)")
     print(f"[CPU Preprocessing] Output saved to: {output_dir}")
     
     return processed
