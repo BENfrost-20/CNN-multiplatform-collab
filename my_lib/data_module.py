@@ -63,6 +63,309 @@ def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_thre
 # =============================================================================
 
 
+class MacenkoNormalizerGPU:
+    """
+    GPU-accelerated Macenko stain normalization using PyTorch.
+    
+    This version runs on GPU/TPU for faster batch preprocessing.
+    Falls back to CPU if no accelerator is available.
+    """
+    
+    def __init__(self, device=None, target_stains=None):
+        """
+        Args:
+            device: torch.device (cuda, mps, xla, or cpu). Auto-detected if None.
+            target_stains: Target stain vectors (2x3 matrix)
+        """
+        if device is None:
+            if torch.cuda.is_available():
+                device = torch.device("cuda")
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                device = torch.device("mps")
+            else:
+                device = torch.device("cpu")
+        self.device = device
+        
+        # Default target stain matrix (H&E reference)
+        if target_stains is None:
+            target_stains = np.array([
+                [0.5626, 0.2159, 0.7201],  # Hematoxylin
+                [0.7201, 0.8012, 0.0895]   # Eosin
+            ])
+        self.target_stains = torch.tensor(target_stains, dtype=torch.float32, device=self.device)
+    
+    def normalize_batch(self, images: torch.Tensor, luminosity_threshold=0.8) -> torch.Tensor:
+        """
+        Normalize a batch of H&E images using Macenko method on GPU.
+        
+        Args:
+            images: Batch of RGB images (B, C, H, W) or (B, H, W, C), float32 [0, 1]
+            luminosity_threshold: Threshold for tissue detection
+            
+        Returns:
+            Normalized images in same format as input
+        """
+        # Ensure BCHW format
+        if images.shape[-1] == 3:  # BHWC -> BCHW
+            images = images.permute(0, 3, 1, 2)
+        
+        images = images.to(self.device)
+        B, C, H, W = images.shape
+        
+        results = []
+        for i in range(B):
+            img = images[i]  # (C, H, W)
+            normalized = self._normalize_single(img, luminosity_threshold)
+            results.append(normalized)
+        
+        return torch.stack(results)
+    
+    def _normalize_single(self, img: torch.Tensor, luminosity_threshold=0.8) -> torch.Tensor:
+        """Normalize a single image (C, H, W)."""
+        C, H, W = img.shape
+        
+        # Reshape to (H*W, C)
+        img_flat = img.permute(1, 2, 0).reshape(-1, 3)
+        
+        # Tissue mask (non-background pixels)
+        luminosity = torch.sqrt(torch.sum(img_flat ** 2, dim=1))
+        tissue_mask = luminosity < luminosity_threshold
+        img_tissue = img_flat[tissue_mask]
+        
+        if img_tissue.shape[0] < 100:
+            return img
+        
+        # Convert to optical density
+        OD = -torch.log(img_tissue + 1e-6)
+        
+        # Remove transparent pixels
+        OD_mask = torch.all(OD > 0.15, dim=1)
+        OD_tissue = OD[OD_mask]
+        
+        if OD_tissue.shape[0] < 100:
+            return img
+        
+        try:
+            # SVD for stain separation
+            U, S, Vh = torch.linalg.svd(OD_tissue.T, full_matrices=False)
+            stain_directions = U[:, :2]
+            
+            # Project onto principal components
+            proj = torch.matmul(OD_tissue, stain_directions)
+            
+            # Find angle extremes
+            angles = torch.atan2(proj[:, 1], proj[:, 0])
+            sorted_indices = torch.argsort(angles)
+            
+            n_pixels = angles.shape[0]
+            min_idx = int(n_pixels * 0.01)
+            max_idx = int(n_pixels * 0.99)
+            
+            min_vec = OD_tissue[sorted_indices[min_idx]]
+            max_vec = OD_tissue[sorted_indices[max_idx]]
+            
+            # Build and normalize stain matrix
+            stain_matrix = torch.stack([min_vec, max_vec])
+            stain_matrix = stain_matrix / torch.norm(stain_matrix, dim=1, keepdim=True)
+            
+            # Ensure H is first
+            if stain_matrix[0, 0] < stain_matrix[1, 0]:
+                stain_matrix = stain_matrix[[1, 0], :]
+            
+            # Calculate concentrations via least squares
+            concentrations = torch.linalg.lstsq(stain_matrix.T, OD.T).solution.T
+            
+            # Normalize concentrations
+            max_conc = torch.quantile(concentrations, 0.99, dim=0)
+            max_conc = torch.where(max_conc == 0, torch.ones_like(max_conc), max_conc)
+            concentrations = concentrations / max_conc
+            
+            # Apply target stains
+            OD_normalized = torch.matmul(concentrations, self.target_stains)
+            
+            # Convert back to RGB
+            img_normalized = torch.exp(-OD_normalized)
+            img_normalized = torch.clamp(img_normalized, 0, 1)
+            
+            # Reconstruct full image
+            result = torch.ones(H * W, 3, device=self.device)
+            result[tissue_mask] = img_normalized
+            result = result.reshape(H, W, 3).permute(2, 0, 1)
+            
+            return result
+            
+        except Exception:
+            return img
+    
+    def normalize(self, img: np.ndarray, luminosity_threshold=0.8) -> np.ndarray:
+        """
+        Normalize a single numpy image (for compatibility).
+        
+        Args:
+            img: RGB image (H, W, 3), uint8
+            
+        Returns:
+            Normalized image (H, W, 3), uint8
+        """
+        img_tensor = torch.tensor(img, dtype=torch.float32, device=self.device) / 255.0
+        img_tensor = img_tensor.permute(2, 0, 1).unsqueeze(0)  # (1, C, H, W)
+        
+        result = self.normalize_batch(img_tensor, luminosity_threshold)
+        result = result[0].permute(1, 2, 0).cpu().numpy()  # (H, W, C)
+        
+        return (result * 255).astype(np.uint8)
+
+
+class ReinhardNormalizerGPU:
+    """
+    GPU-accelerated Reinhard color normalization using PyTorch.
+    
+    This version runs on GPU/TPU for faster batch preprocessing.
+    """
+    
+    def __init__(self, device=None, target_means=None, target_stds=None):
+        """
+        Args:
+            device: torch.device (cuda, mps, xla, or cpu). Auto-detected if None.
+            target_means: Target LAB means [L, A, B]
+            target_stds: Target LAB stds [L, A, B]
+        """
+        if device is None:
+            if torch.cuda.is_available():
+                device = torch.device("cuda")
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                device = torch.device("mps")
+            else:
+                device = torch.device("cpu")
+        self.device = device
+        
+        # Default target statistics
+        if target_means is None:
+            target_means = [70.0, 0.0, 0.0]
+        if target_stds is None:
+            target_stds = [10.0, 10.0, 10.0]
+            
+        self.target_means = torch.tensor(target_means, dtype=torch.float32, device=self.device)
+        self.target_stds = torch.tensor(target_stds, dtype=torch.float32, device=self.device)
+        
+        # RGB to LAB conversion matrices (D65 illuminant)
+        self.rgb_to_xyz = torch.tensor([
+            [0.412453, 0.357580, 0.180423],
+            [0.212671, 0.715160, 0.072169],
+            [0.019334, 0.119193, 0.950227]
+        ], dtype=torch.float32, device=self.device)
+        
+        self.xyz_ref = torch.tensor([0.95047, 1.0, 1.08883], dtype=torch.float32, device=self.device)
+    
+    def _rgb_to_lab(self, rgb: torch.Tensor) -> torch.Tensor:
+        """Convert RGB (B, C, H, W) to LAB color space."""
+        B, C, H, W = rgb.shape
+        
+        # Reshape for matrix multiplication: (B, H, W, C)
+        rgb_hwc = rgb.permute(0, 2, 3, 1)
+        
+        # RGB to XYZ
+        xyz = torch.matmul(rgb_hwc, self.rgb_to_xyz.T)
+        
+        # Normalize by reference white
+        xyz = xyz / self.xyz_ref
+        
+        # XYZ to LAB
+        epsilon = 0.008856
+        kappa = 903.3
+        
+        mask = xyz > epsilon
+        xyz_f = torch.where(mask, xyz ** (1/3), (kappa * xyz + 16) / 116)
+        
+        L = 116 * xyz_f[..., 1] - 16
+        A = 500 * (xyz_f[..., 0] - xyz_f[..., 1])
+        B_ch = 200 * (xyz_f[..., 1] - xyz_f[..., 2])
+        
+        lab = torch.stack([L, A, B_ch], dim=-1)  # (B, H, W, 3)
+        return lab.permute(0, 3, 1, 2)  # (B, C, H, W)
+    
+    def _lab_to_rgb(self, lab: torch.Tensor) -> torch.Tensor:
+        """Convert LAB (B, C, H, W) to RGB color space."""
+        B, C, H, W = lab.shape
+        
+        # Reshape: (B, H, W, C)
+        lab_hwc = lab.permute(0, 2, 3, 1)
+        
+        L, A, B_ch = lab_hwc[..., 0], lab_hwc[..., 1], lab_hwc[..., 2]
+        
+        # LAB to XYZ
+        fy = (L + 16) / 116
+        fx = A / 500 + fy
+        fz = fy - B_ch / 200
+        
+        epsilon = 0.008856
+        kappa = 903.3
+        
+        x = torch.where(fx ** 3 > epsilon, fx ** 3, (116 * fx - 16) / kappa)
+        y = torch.where(L > kappa * epsilon, ((L + 16) / 116) ** 3, L / kappa)
+        z = torch.where(fz ** 3 > epsilon, fz ** 3, (116 * fz - 16) / kappa)
+        
+        xyz = torch.stack([x, y, z], dim=-1) * self.xyz_ref
+        
+        # XYZ to RGB
+        xyz_to_rgb = torch.linalg.inv(self.rgb_to_xyz)
+        rgb_hwc = torch.matmul(xyz, xyz_to_rgb.T)
+        rgb_hwc = torch.clamp(rgb_hwc, 0, 1)
+        
+        return rgb_hwc.permute(0, 3, 1, 2)  # (B, C, H, W)
+    
+    def normalize_batch(self, images: torch.Tensor) -> torch.Tensor:
+        """
+        Normalize a batch of images using Reinhard method on GPU.
+        
+        Args:
+            images: Batch of RGB images (B, C, H, W), float32 [0, 1]
+            
+        Returns:
+            Normalized images (B, C, H, W)
+        """
+        images = images.to(self.device)
+        
+        # Convert to LAB
+        lab = self._rgb_to_lab(images)
+        
+        # Calculate per-image statistics
+        # Shape: (B, C, 1, 1)
+        img_means = lab.mean(dim=(2, 3), keepdim=True)
+        img_stds = lab.std(dim=(2, 3), keepdim=True)
+        img_stds = torch.where(img_stds == 0, torch.ones_like(img_stds), img_stds)
+        
+        # Normalize to target statistics
+        target_means = self.target_means.view(1, 3, 1, 1)
+        target_stds = self.target_stds.view(1, 3, 1, 1)
+        
+        lab_normalized = (lab - img_means) / img_stds
+        lab_normalized = lab_normalized * target_stds + target_means
+        
+        # Convert back to RGB
+        rgb_normalized = self._lab_to_rgb(lab_normalized)
+        
+        return rgb_normalized
+    
+    def normalize(self, img: np.ndarray) -> np.ndarray:
+        """
+        Normalize a single numpy image (for compatibility).
+        
+        Args:
+            img: RGB image (H, W, 3), uint8
+            
+        Returns:
+            Normalized image (H, W, 3), uint8
+        """
+        img_tensor = torch.tensor(img, dtype=torch.float32, device=self.device) / 255.0
+        img_tensor = img_tensor.permute(2, 0, 1).unsqueeze(0)  # (1, C, H, W)
+        
+        result = self.normalize_batch(img_tensor)
+        result = result[0].permute(1, 2, 0).cpu().numpy()  # (H, W, C)
+        
+        return (result * 255).astype(np.uint8)
+
+
 class MacenkoNormalizer:
     """
     Macenko stain normalization for H&E histopathology images.
@@ -254,30 +557,182 @@ class StainNormalizationTransform(A.ImageOnlyTransform):
     """
     Albumentations-compatible transform for stain normalization.
     
-    Can use either Macenko or Reinhard method.
+    Can use either Macenko or Reinhard method, with optional GPU acceleration.
     """
     
-    def __init__(self, method='macenko', always_apply=False, p=1.0):
+    def __init__(self, method='macenko', use_gpu=False, device=None, always_apply=False, p=1.0):
         """
         Args:
             method: 'macenko' or 'reinhard'
+            use_gpu: If True, use GPU-accelerated normalizer
+            device: torch.device for GPU normalizer (auto-detected if None)
             always_apply: Always apply transform
             p: Probability of applying transform
         """
         super(StainNormalizationTransform, self).__init__(always_apply, p)
         
-        if method == 'macenko':
-            self.normalizer = MacenkoNormalizer()
-        elif method == 'reinhard':
-            self.normalizer = ReinhardNormalizer()
+        if use_gpu:
+            if method == 'macenko':
+                self.normalizer = MacenkoNormalizerGPU(device=device)
+            elif method == 'reinhard':
+                self.normalizer = ReinhardNormalizerGPU(device=device)
+            else:
+                raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'")
         else:
-            raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'")
+            if method == 'macenko':
+                self.normalizer = MacenkoNormalizer()
+            elif method == 'reinhard':
+                self.normalizer = ReinhardNormalizer()
+            else:
+                raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'")
         
         self.method = method
+        self.use_gpu = use_gpu
     
     def apply(self, img, **params):
         """Apply stain normalization to image."""
         return self.normalizer.normalize(img)
+
+
+def preprocess_dataset_gpu(
+    input_dir: str,
+    output_dir: str,
+    method: str = 'macenko',
+    batch_size: int = 32,
+    img_size: int = 352,
+    device=None,
+    num_workers: int = 4,
+):
+    """
+    GPU-accelerated batch preprocessing of the entire dataset.
+    
+    This function processes images in batches on GPU, which is much faster
+    than CPU-based per-image normalization. Ideal for TPU/GPU environments.
+    
+    Args:
+        input_dir: Directory containing input images
+        output_dir: Directory to save normalized images
+        method: 'macenko' or 'reinhard'
+        batch_size: Number of images per batch (adjust based on GPU memory)
+        img_size: Target image size for resizing
+        device: torch.device (auto-detected if None)
+        num_workers: Number of workers for data loading
+    
+    Example:
+        preprocess_dataset_gpu(
+            input_dir='data/train_data',
+            output_dir='data_preprocessed/train_data',
+            method='macenko',
+            batch_size=64,
+            device=torch.device('cuda')
+        )
+    """
+    import os
+    from PIL import Image
+    
+    # Auto-detect device
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    
+    print(f"[GPU Preprocessing] Using device: {device}")
+    print(f"[GPU Preprocessing] Method: {method}, Batch size: {batch_size}")
+    
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Initialize GPU normalizer
+    if method == 'macenko':
+        normalizer = MacenkoNormalizerGPU(device=device)
+    elif method == 'reinhard':
+        normalizer = ReinhardNormalizerGPU(device=device)
+    else:
+        raise ValueError(f"Unknown method: {method}")
+    
+    # Get list of images
+    image_files = [f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))]
+    total_images = len(image_files)
+    
+    print(f"[GPU Preprocessing] Found {total_images} images to process")
+    
+    # Process in batches
+    processed = 0
+    for batch_start in tqdm(range(0, total_images, batch_size), desc="Processing batches"):
+        batch_end = min(batch_start + batch_size, total_images)
+        batch_files = image_files[batch_start:batch_end]
+        
+        # Load batch
+        batch_images = []
+        valid_files = []
+        for fname in batch_files:
+            try:
+                img_path = os.path.join(input_dir, fname)
+                img = cv2.imread(img_path)
+                if img is None:
+                    continue
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                
+                # Resize if needed
+                if img.shape[0] != img_size or img.shape[1] != img_size:
+                    img = cv2.resize(img, (img_size, img_size), interpolation=cv2.INTER_AREA)
+                
+                batch_images.append(img)
+                valid_files.append(fname)
+            except Exception as e:
+                print(f"Warning: Could not load {fname}: {e}")
+                continue
+        
+        if len(batch_images) == 0:
+            continue
+        
+        # Convert to tensor batch
+        batch_tensor = torch.stack([
+            torch.tensor(img, dtype=torch.float32) / 255.0 
+            for img in batch_images
+        ])
+        batch_tensor = batch_tensor.permute(0, 3, 1, 2)  # (B, H, W, C) -> (B, C, H, W)
+        
+        # Normalize on GPU
+        try:
+            with torch.no_grad():
+                if method == 'reinhard':
+                    normalized_batch = normalizer.normalize_batch(batch_tensor)
+                else:
+                    normalized_batch = normalizer.normalize_batch(batch_tensor)
+            
+            # Save results
+            normalized_batch = normalized_batch.permute(0, 2, 3, 1).cpu().numpy()  # (B, H, W, C)
+            
+            for i, fname in enumerate(valid_files):
+                out_path = os.path.join(output_dir, fname)
+                img_out = (normalized_batch[i] * 255).astype(np.uint8)
+                img_out = cv2.cvtColor(img_out, cv2.COLOR_RGB2BGR)
+                cv2.imwrite(out_path, img_out)
+            
+            processed += len(valid_files)
+            
+        except Exception as e:
+            print(f"Warning: Batch processing failed, falling back to CPU for this batch: {e}")
+            # Fallback to CPU for this batch
+            cpu_normalizer = MacenkoNormalizer() if method == 'macenko' else ReinhardNormalizer()
+            for i, (img, fname) in enumerate(zip(batch_images, valid_files)):
+                try:
+                    img_normalized = cpu_normalizer.normalize(img)
+                    out_path = os.path.join(output_dir, fname)
+                    img_out = cv2.cvtColor(img_normalized, cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(out_path, img_out)
+                    processed += 1
+                except Exception as e2:
+                    print(f"Warning: Could not process {fname}: {e2}")
+    
+    print(f"[GPU Preprocessing] ✓ Processed {processed}/{total_images} images")
+    print(f"[GPU Preprocessing] Output saved to: {output_dir}")
+    
+    return processed
 
 
 def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
