@@ -102,6 +102,23 @@ class FocalLoss(nn.Module):
             return loss
 
 
+def make_class_weights(counts):
+    """
+    Compute inverse-frequency class weights from class counts.
+    
+    Weights are normalized so that their mean equals 1.0.
+    
+    Args:
+        counts: Number of samples per class (list, array, or tensor).
+    
+    Returns:
+        torch.Tensor: Per-class weights with mean = 1.0.
+    """
+    weights = 1.0 / torch.tensor(counts, dtype=torch.float)
+    weights = weights / weights.mean()
+    return weights
+
+
 def make_class_weights_from_counts(class_counts: Sequence[int]) -> torch.Tensor:
     """
     Compute inverse-frequency class weights from class counts.
