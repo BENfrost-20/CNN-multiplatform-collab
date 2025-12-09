@@ -125,6 +125,7 @@ def preprocess_stain_normalization(
     method: str = 'macenko',
     classification_json: str = None,
     crop_tissue: bool = True,
+    img_size: int = 352,
 ):
     """
     Apply stain normalization to all training images and save to new directory.
@@ -133,22 +134,18 @@ def preprocess_stain_normalization(
     normalization during training. Run this once, then point your dataloader to
     the output directory.
     
+    Uses GPU acceleration when available (CUDA/MPS), falls back to CPU multiprocessing.
+    
     Args:
         data_dir: Path to original training data directory
         output_dir: Path where normalized images will be saved
         method: 'macenko' or 'reinhard'
         classification_json: Optional JSON to get list of files to process
         crop_tissue: If True, also crops tissue region to remove padding/background
+        img_size: Target image size for preprocessing (default: 352)
     """
-    from my_lib.data_module import MacenkoNormalizer, ReinhardNormalizer
-    
-    # Select normalizer
-    if method == 'macenko':
-        normalizer = MacenkoNormalizer()
-    elif method == 'reinhard':
-        normalizer = ReinhardNormalizer()
-    else:
-        raise ValueError(f"Unknown method: {method}")
+    import torch
+    from my_lib.data_module import preprocess_dataset_gpu, preprocess_dataset_multiprocessing
     
     print(f"\n{'='*60}")
     print(f"PREPROCESSING: {method.upper()} Stain Normalization")
@@ -161,42 +158,34 @@ def preprocess_stain_normalization(
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
     
-    # Get list of images to process
-    image_files = [f for f in os.listdir(data_dir) 
-                   if f.lower().endswith(('.jpg', '.png', '.jpeg'))]
+    # Determine best preprocessing method
+    use_gpu = torch.cuda.is_available() or (hasattr(torch.backends, 'mps') and torch.backends.mps.is_available())
     
-    print(f"\nProcessing {len(image_files)} images...")
-    
-    # Process each image
-    for filename in tqdm(image_files, desc="Normalizing + Cropping" if crop_tissue else "Normalizing"):
-        input_path = os.path.join(data_dir, filename)
-        output_path = os.path.join(output_dir, filename)
-        
-        # Load image
-        img = cv2.imread(input_path)
-        if img is None:
-            print(f"Warning: Could not load {filename}")
-            continue
-        
-        # Crop tissue region if enabled (before normalization is more robust)
-        if crop_tissue:
-            img = crop_tissue_region(img, min_aspect_ratio=0.3)
-        
-        # Convert BGR to RGB
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        
-        # Apply normalization
-        img_normalized = normalizer.normalize(img_rgb)
-        
-        # Convert back to BGR for saving
-        img_bgr = cv2.cvtColor(img_normalized, cv2.COLOR_RGB2BGR)
-        
-        # Save
-        cv2.imwrite(output_path, img_bgr)
+    if use_gpu:
+        # Use GPU-accelerated preprocessing
+        device = torch.device("cuda" if torch.cuda.is_available() else "mps")
+        print(f"Using GPU preprocessing on {device}")
+        preprocess_dataset_gpu(
+            input_dir=data_dir,
+            output_dir=output_dir,
+            method=method,
+            batch_size=32,  # Adjust based on GPU memory
+            img_size=img_size,
+            device=device,
+        )
+    else:
+        # Use CPU multiprocessing
+        print("Using CPU multiprocessing")
+        preprocess_dataset_multiprocessing(
+            input_dir=data_dir,
+            output_dir=output_dir,
+            method=method,
+            img_size=img_size,
+        )
     
     print(f"\n✓ Preprocessing complete! Images saved to: {output_dir}")
     if crop_tissue:
-        print(f"  Images include tissue region cropping (no padding/background)")
+        print(f"  Note: Set crop_tissue=False in future runs as images are preprocessed")
     print(f"  Update your data_dir to '{output_dir}' and set stain_normalization=None")
 
 
