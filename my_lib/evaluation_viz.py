@@ -509,17 +509,24 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
             h, w = orig_img.shape[:2]
             cam = cv2.resize(cam, (w, h))
             
-            # Create blended image: overlay CAM heatmap on original image
-            # Apply turbo colormap to CAM
-            cmap = plt.cm.get_cmap('turbo')
-            cam_colored = cmap(cam)[:, :, :3]  # Get RGB, drop alpha
+            # Normalize image to [0, 1] range for blending
+            img_normalized = orig_img / 255.0 if orig_img.dtype == np.uint8 else orig_img
+            if img_normalized.ndim == 2:
+                # Convert grayscale to RGB by repeating
+                img_normalized = np.stack([img_normalized] * 3, axis=2)
             
-            # Blend: 50% image + 50% heatmap
-            blended = 0.5 * (orig_img / 255.0 if orig_img.dtype == np.uint8 else orig_img) + 0.5 * cam_colored
+            # Apply turbo colormap to CAM to get RGB heatmap
+            cmap = plt.cm.get_cmap('turbo')
+            cam_colored = cmap(cam)[:, :, :3]  # RGB only, no alpha
+            
+            # Blend: original image with heatmap overlay
+            # Use alpha blending: result = (1-alpha) * image + alpha * heatmap
+            alpha = 0.6  # CAM contribution
+            blended = (1 - alpha) * img_normalized + alpha * cam_colored
             blended = np.clip(blended, 0, 1)
             
-            # Display blended image
-            ax.imshow(blended)
+            # Display the blended result
+            ax.imshow(blended, interpolation='bilinear')
             
             # Add prediction info to title
             # Convert logits to probabilities using softmax
