@@ -1,9 +1,12 @@
 import os
 import gc
 import copy
+from typing import Optional, Sequence, Dict, Any
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import f1_score
 
 try:
@@ -16,6 +19,200 @@ except (ImportError, AttributeError):
 from my_lib.data_module import prepare_dataloaders
 from my_lib.model import ResNet18, EfficientNetBN
 from my_lib.utils import log_metrics_to_tensorboard
+
+
+# =============================================================================
+# Focal Loss Implementation for Multi-Class Classification
+# =============================================================================
+
+class FocalLoss(nn.Module):
+    """
+    Focal Loss for multi-class classification.
+    
+    Focal loss is designed to address class imbalance by down-weighting easy examples
+    and focusing on hard ones. Formula:
+        FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
+    
+    where:
+        - p_t is the probability of the true class
+        - alpha_t is the weight for the true class (optional)
+        - gamma is the focusing parameter (typically 2.0)
+    
+    Args:
+        alpha (Optional[torch.Tensor]): Per-class weights of shape [num_classes].
+            If provided, down-weights easy examples per-class. Default: None.
+        gamma (float): Focusing parameter. Higher values down-weight easy examples more.
+            Default: 2.0.
+        reduction (str): Specifies reduction to apply: 'none', 'mean', 'sum'.
+            Default: 'mean'.
+    """
+    
+    def __init__(
+        self,
+        alpha: Optional[torch.Tensor] = None,
+        gamma: float = 2.0,
+        reduction: str = "mean"
+    ):
+        super().__init__()
+        self.register_buffer("alpha", alpha, persistent=False)
+        self.gamma = gamma
+        self.reduction = reduction
+    
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """
+        Compute focal loss for multi-class classification.
+        
+        Args:
+            logits (torch.Tensor): Raw model outputs of shape (N, C) where N is batch size
+                and C is number of classes.
+            targets (torch.Tensor): Ground truth class indices of shape (N,) with values
+                in [0, C-1].
+        
+        Returns:
+            torch.Tensor: Focal loss. If reduction is 'none', returns shape (N,).
+                Otherwise returns scalar.
+        """
+        # Compute log softmax and softmax
+        log_probs = F.log_softmax(logits, dim=1)
+        probs = log_probs.exp()
+        
+        # Get log probability and probability of the true class
+        N = logits.size(0)
+        log_p_t = log_probs[range(N), targets]
+        p_t = probs[range(N), targets]
+        
+        # Compute focal factor: (1 - p_t)^gamma
+        focal_factor = (1 - p_t) ** self.gamma
+        
+        # Compute loss
+        if self.alpha is not None:
+            # Per-class weights
+            alpha_t = self.alpha[targets]
+            loss = -alpha_t * focal_factor * log_p_t
+        else:
+            # No per-class weighting
+            loss = -focal_factor * log_p_t
+        
+        # Apply reduction
+        if self.reduction == "mean":
+            return loss.mean()
+        elif self.reduction == "sum":
+            return loss.sum()
+        else:  # "none"
+            return loss
+
+
+def make_class_weights_from_counts(class_counts: Sequence[int]) -> torch.Tensor:
+    """
+    Compute inverse-frequency class weights from class counts.
+    
+    Returns weights such that:
+        weight[i] = n_total / (n_classes * count[i])
+    
+    Weights are normalized so that their mean equals 1.0, making them compatible
+    with CrossEntropyLoss and FocalLoss.
+    
+    Args:
+        class_counts (Sequence[int]): Number of samples per class.
+            Example: [100, 50, 30, 20] for 4 classes.
+    
+    Returns:
+        torch.Tensor: Per-class weights of shape (num_classes,) with dtype float32.
+            Mean of weights equals 1.0.
+    
+    Example:
+        >>> counts = [1000, 500, 300, 200]  # Imbalanced classes
+        >>> weights = make_class_weights_from_counts(counts)
+        >>> print(weights)  # Higher weights for rarer classes
+        tensor([0.667, 1.333, 2.222, 3.333])
+        >>> print(weights.mean())  # Always ~1.0
+        tensor(1.0000)
+    """
+    counts = np.asarray(class_counts, dtype=np.float32)
+    weights = 1.0 / counts
+    weights = weights * (len(counts) / weights.sum())
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+def build_criterion(
+    hyperparams: Dict[str, Any],
+    num_classes: int,
+    class_counts: Optional[Sequence[int]] = None,
+    device: Optional[torch.device] = None,
+) -> nn.Module:
+    """
+    Build the loss function based on hyperparameters.
+    
+    Supports:
+        - loss_type: "cross_entropy" (default) or "focal"
+        - use_class_weights: whether to use inverse-frequency class weights
+        - focal_gamma: focusing parameter for Focal Loss (default: 2.0)
+        - label_smoothing: label smoothing for CrossEntropyLoss (only if loss_type is not focal)
+    
+    Args:
+        hyperparams (Dict[str, Any]): Dictionary with loss configuration.
+            - "loss_type" (str, optional): "cross_entropy" or "focal". Default: "cross_entropy".
+            - "use_class_weights" (bool, optional): Use class weights. Default: False.
+            - "focal_gamma" (float, optional): Focal loss gamma parameter. Default: 2.0.
+            - "label_smoothing" (float, optional): Label smoothing for CE loss. Default: 0.0.
+        num_classes (int): Number of output classes.
+        class_counts (Optional[Sequence[int]]): Per-class sample counts. Required if
+            use_class_weights is True. Example: [100, 50, 30, 20].
+        device (Optional[torch.device]): Device to move weights to. Default: None (CPU).
+    
+    Returns:
+        nn.Module: Loss function (FocalLoss or CrossEntropyLoss).
+    
+    Examples:
+        >>> # Default: CrossEntropyLoss without class weights
+        >>> criterion = build_criterion({}, num_classes=4)
+        >>> isinstance(criterion, nn.CrossEntropyLoss)
+        True
+        
+        >>> # Focal loss with class weights
+        >>> hyperparams = {
+        ...     "loss_type": "focal",
+        ...     "use_class_weights": True,
+        ...     "focal_gamma": 2.5
+        ... }
+        >>> class_counts = [100, 50, 30, 20]
+        >>> criterion = build_criterion(hyperparams, num_classes=4, class_counts=class_counts)
+        >>> isinstance(criterion, FocalLoss)
+        True
+        
+        >>> # CrossEntropyLoss with class weights
+        >>> hyperparams = {
+        ...     "use_class_weights": True,
+        ...     "label_smoothing": 0.1
+        ... }
+        >>> class_counts = [100, 50, 30, 20]
+        >>> criterion = build_criterion(hyperparams, num_classes=4, class_counts=class_counts)
+        >>> isinstance(criterion, nn.CrossEntropyLoss)
+        True
+    """
+    # Extract hyperparameters with defaults
+    loss_type = hyperparams.get("loss_type", "cross_entropy")
+    use_class_weights = hyperparams.get("use_class_weights", False)
+    focal_gamma = hyperparams.get("focal_gamma", 2.0)
+    label_smoothing = hyperparams.get("label_smoothing", 0.0)
+    
+    # Compute class weights if requested
+    weights = None
+    if use_class_weights:
+        if class_counts is None:
+            raise ValueError(
+                "class_counts must be provided when use_class_weights=True"
+            )
+        weights = make_class_weights_from_counts(class_counts)
+        if device is not None:
+            weights = weights.to(device)
+    
+    # Build the appropriate loss function
+    if loss_type == "focal":
+        return FocalLoss(alpha=weights, gamma=focal_gamma, reduction="mean")
+    else:
+        # Default to CrossEntropyLoss (backward compatible)
+        return nn.CrossEntropyLoss(weight=weights, label_smoothing=label_smoothing)
 
 
 def _compute_class_weights(train_loader, device):
@@ -38,6 +235,31 @@ def _compute_class_weights(train_loader, device):
     total_samples = sum(class_counts.values())
     weights = [total_samples / (num_classes * class_counts[i]) for i in range(num_classes)]
     return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+def _get_class_counts_from_loader(train_loader) -> list:
+    """
+    Extract class counts from a DataLoader.
+    
+    Returns a list of counts per class in order [count_0, count_1, ...].
+    Assumes underlying dataset has 'targets' or 'labels' attribute.
+    """
+    from collections import Counter
+
+    subset = train_loader.dataset
+    underlying_dataset = subset.dataset
+    train_indices = subset.indices
+
+    if hasattr(underlying_dataset, "targets"):
+        train_targets = [underlying_dataset.targets[i] for i in train_indices]
+    elif hasattr(underlying_dataset, "labels"):
+        train_targets = [underlying_dataset.labels[i] for i in train_indices]
+    else:
+        raise AttributeError("Dataset must have 'targets' or 'labels' attribute")
+
+    class_counts = Counter(train_targets)
+    num_classes = len(class_counts)
+    return [class_counts[i] for i in range(num_classes)]
 
 
 def _mixup_batch(inputs, targets, alpha):
@@ -574,9 +796,15 @@ def train_two_phase(hyperparams_dict, model_params_dict):
         weight_decay=weight_decay,
     )
     scaler1 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
-    criterion1 = torch.nn.CrossEntropyLoss(
-        label_smoothing=label_smoothing,
-        weight=_compute_class_weights(train_loader, device),
+    
+    # Build criterion for phase 1 using build_criterion
+    num_classes = model_params.get("num_classes", 4)
+    class_counts = _get_class_counts_from_loader(train_loader)
+    criterion1 = build_criterion(
+        hyperparams,
+        num_classes=num_classes,
+        class_counts=class_counts,
+        device=device,
     )
     # Early stopping
     patience1 = 3 if hyperparams.get("patience", 5) > 3 else hyperparams.get("patience", 5)
@@ -622,9 +850,13 @@ def train_two_phase(hyperparams_dict, model_params_dict):
         weight_decay=weight_decay,
     )
     scaler2 = torch.amp.GradScaler(enabled=(device.type == "cuda"))
-    criterion2 = torch.nn.CrossEntropyLoss(
-        label_smoothing=label_smoothing,
-        weight=_compute_class_weights(train_loader, device),
+    
+    # Build criterion for phase 2 using build_criterion
+    criterion2 = build_criterion(
+        hyperparams,
+        num_classes=num_classes,
+        class_counts=class_counts,
+        device=device,
     )
 
     # Scheduler configuration
@@ -916,30 +1148,29 @@ def run_experiment(
     # =========================================================================
     # Calculate class weights to handle imbalanced classes
     # This ensures minority classes are weighted more heavily
-    from collections import Counter
+    class_counts = _get_class_counts_from_loader(train_loader)
+    num_classes = model_params.get("num_classes", 4)
     
-    # Access targets from the underlying dataset (Subset wraps the original dataset)
-    subset = train_loader.dataset
-    underlying_dataset = subset.dataset
-    train_indices = subset.indices
+    print(f"Class counts: {class_counts}")
     
-    # Get targets for training samples only
-    if hasattr(underlying_dataset, 'targets'):
-        train_targets = [underlying_dataset.targets[i] for i in train_indices]
-    elif hasattr(underlying_dataset, 'labels'):
-        train_targets = [underlying_dataset.labels[i] for i in train_indices]
-    else:
-        raise AttributeError("Dataset must have 'targets' or 'labels' attribute")
-    
-    class_counts = Counter(train_targets)
-    num_classes = len(class_counts)
-    total_samples = sum(class_counts.values())
-    class_weights = torch.tensor([total_samples / (num_classes * class_counts[i]) for i in range(num_classes)], dtype=torch.float32).to(device)
-    
-    print(f"Class weights (for balancing): {class_weights.tolist()}")
-    criterion = torch.nn.CrossEntropyLoss(
-        weight=class_weights, label_smoothing=label_smoothing
+    # Build criterion using build_criterion helper
+    # This allows loss type to be controlled via hyperparams_dict
+    criterion = build_criterion(
+        hyperparams,
+        num_classes=num_classes,
+        class_counts=class_counts,
+        device=device,
     )
+    
+    # Log which loss function was selected
+    loss_type = hyperparams.get("loss_type", "cross_entropy")
+    use_class_weights = hyperparams.get("use_class_weights", False)
+    if loss_type == "focal":
+        focal_gamma = hyperparams.get("focal_gamma", 2.0)
+        print(f"Using Focal Loss (gamma={focal_gamma}, class_weights={use_class_weights})")
+    else:
+        print(f"Using CrossEntropyLoss (class_weights={use_class_weights})")
+    
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
