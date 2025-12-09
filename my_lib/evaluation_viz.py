@@ -515,7 +515,9 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
             im = ax.imshow(cam, cmap='turbo', alpha=0.5)
             
             # Add prediction info to title
-            conf = outputs[i, class_idx].cpu().numpy() * 100
+            # Convert logits to probabilities using softmax
+            probs = torch.softmax(outputs[i], dim=0)
+            conf = probs[class_idx].cpu().numpy() * 100
             ax.set_title(f"{idx_to_label[class_idx]}\n({conf:.1f}%)", 
                         fontsize=12, fontweight='bold')
             ax.axis('off')
