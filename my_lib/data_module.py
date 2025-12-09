@@ -781,6 +781,50 @@ def preprocess_dataset_gpu(
     return processed
 
 
+def _process_single_image_worker(args):
+    """
+    Worker function for multiprocessing-based image preprocessing.
+    
+    Must be defined at module level to be picklable by multiprocessing.Pool.
+    
+    Args:
+        args: Tuple of (fname, input_dir, output_dir, img_size, method)
+        
+    Returns:
+        Tuple of (fname, success, error_message)
+    """
+    fname, input_dir, output_dir, img_size, method = args
+    try:
+        # Create normalizer in worker process
+        if method == 'macenko':
+            normalizer = MacenkoNormalizer()
+        else:
+            normalizer = ReinhardNormalizer()
+        
+        img_path = os.path.join(input_dir, fname)
+        img = cv2.imread(img_path)
+        if img is None:
+            return (fname, False, "Could not read image")
+        
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        
+        # Resize if needed
+        if img.shape[0] != img_size or img.shape[1] != img_size:
+            img = cv2.resize(img, (img_size, img_size), interpolation=cv2.INTER_AREA)
+        
+        # Normalize
+        img_normalized = normalizer.normalize(img)
+        
+        # Save
+        out_path = os.path.join(output_dir, fname)
+        img_out = cv2.cvtColor(img_normalized, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(out_path, img_out)
+        
+        return (fname, True, None)
+    except Exception as e:
+        return (fname, False, str(e))
+
+
 def preprocess_dataset_multiprocessing(
     input_dir: str,
     output_dir: str,
@@ -812,7 +856,6 @@ def preprocess_dataset_multiprocessing(
     """
     import os
     from multiprocessing import Pool, cpu_count
-    from functools import partial
     
     if num_workers is None:
         num_workers = cpu_count()
@@ -829,58 +872,23 @@ def preprocess_dataset_multiprocessing(
     
     print(f"[CPU Preprocessing] Found {total_images} images to process")
     
-    # Initialize CPU normalizer (will be pickled for workers)
-    if method == 'macenko':
-        normalizer_class = MacenkoNormalizer
-    elif method == 'reinhard':
-        normalizer_class = ReinhardNormalizer
-    else:
-        raise ValueError(f"Unknown method: {method}")
+    # Validate method
+    if method not in ('macenko', 'reinhard'):
+        raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'.")
     
-    def process_single_image(fname, input_dir, output_dir, img_size, normalizer_class):
-        """Process a single image (worker function)."""
-        try:
-            # Create normalizer in worker process
-            normalizer = normalizer_class()
-            
-            img_path = os.path.join(input_dir, fname)
-            img = cv2.imread(img_path)
-            if img is None:
-                return (fname, False, "Could not read image")
-            
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            
-            # Resize if needed
-            if img.shape[0] != img_size or img.shape[1] != img_size:
-                img = cv2.resize(img, (img_size, img_size), interpolation=cv2.INTER_AREA)
-            
-            # Normalize
-            img_normalized = normalizer.normalize(img)
-            
-            # Save
-            out_path = os.path.join(output_dir, fname)
-            img_out = cv2.cvtColor(img_normalized, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(out_path, img_out)
-            
-            return (fname, True, None)
-        except Exception as e:
-            return (fname, False, str(e))
+    # Create argument tuples for the worker function
+    # Each tuple contains: (fname, input_dir, output_dir, img_size, method)
+    worker_args = [
+        (fname, input_dir, output_dir, img_size, method)
+        for fname in image_files
+    ]
     
-    # Create partial function with fixed arguments
-    worker_fn = partial(
-        process_single_image,
-        input_dir=input_dir,
-        output_dir=output_dir,
-        img_size=img_size,
-        normalizer_class=normalizer_class
-    )
-    
-    # Process in parallel
+    # Process in parallel using module-level worker function
     processed = 0
     failed = 0
     with Pool(num_workers) as pool:
         results = list(tqdm(
-            pool.imap(worker_fn, image_files),
+            pool.imap(_process_single_image_worker, worker_args),
             total=total_images,
             desc="Processing images"
         ))
