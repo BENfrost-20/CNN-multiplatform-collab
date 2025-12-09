@@ -518,6 +518,7 @@ def run_experiment(
         enable_augmentation=enable_augmentation,
         augment_prob=augment_prob,
         seed=seed,
+        preload_in_memory=True,
     )
 
     logger.info(f"Train samples: {len(train_loader.dataset)}")
