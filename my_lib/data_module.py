@@ -822,6 +822,12 @@ def _process_single_image_worker(args):
         Tuple of (fname, success, error_message)
     """
     fname, input_dir, output_dir, img_size, method = args
+    
+    # Skip mask images
+    fname_lower = fname.lower()
+    if fname_lower.startswith('mask') or '_mask' in fname_lower:
+        return (fname, False, "Skipped mask file")
+    
     try:
         # Create normalizer in worker process
         if method == 'macenko':
