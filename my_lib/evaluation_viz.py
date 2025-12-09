@@ -474,34 +474,40 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
             for channel_idx, weight in enumerate(fc_weights[class_idx]):
                 cam += weight * feature_maps[i, channel_idx]
             
-            # Resize CAM to match original image size
-            cam = cv2.resize(cam, (img_size, img_size))
-            
             # Apply ReLU to keep only positive activations
             cam = np.maximum(cam, 0)
-            
+
             # Normalize to [0, 1]
             cam_max = cam.max()
             if cam_max > 0:
                 cam = cam / cam_max
-            else:
-                cam = cam  # Handle edge case of all-zero CAM
-            
-            # Convert original image to numpy if it's a tensor
+
+            # Prepare the true original image without resizing so overlay matches exactly
             orig_img = original_images[i]
             if isinstance(orig_img, torch.Tensor):
-                # Convert from normalized tensor to uint8
-                orig_img = orig_img.cpu().numpy()
-                # If normalized (0-1), scale to 0-255
-                if orig_img.max() <= 1.0:
-                    orig_img = (orig_img * 255).astype(np.uint8)
-                # If in channels-first format (C, H, W), transpose to (H, W, C)
-                if orig_img.ndim == 3 and orig_img.shape[0] in [1, 3, 4]:
-                    orig_img = np.transpose(orig_img, (1, 2, 0))
-                    if orig_img.shape[2] == 1:
-                        orig_img = orig_img[:, :, 0]
+                orig_img = orig_img.detach().cpu().numpy()
             else:
-                orig_img = orig_img.astype(np.uint8)
+                orig_img = np.asarray(orig_img)
+
+            is_chw = orig_img.ndim == 3 and orig_img.shape[0] in [1, 3, 4]
+
+            # Normalize and convert to uint8 for consistent display
+            if orig_img.dtype != np.uint8:
+                orig_max = float(orig_img.max()) if orig_img.size else 0.0
+                clip_high = 1.0 if orig_max <= 1.0 else 255.0
+                orig_img = np.clip(orig_img, 0, clip_high)
+                if clip_high == 1.0:
+                    orig_img = (orig_img * 255.0).astype(np.uint8)
+                else:
+                    orig_img = orig_img.astype(np.uint8)
+
+            if is_chw:
+                orig_img = np.transpose(orig_img, (1, 2, 0))
+            if orig_img.ndim == 3 and orig_img.shape[2] == 1:
+                orig_img = orig_img[:, :, 0]
+
+            h, w = orig_img.shape[:2]
+            cam = cv2.resize(cam, (w, h))
             
             # Display original image with CAM overlay
             ax.imshow(orig_img, cmap='gray' if orig_img.ndim == 2 else None)
