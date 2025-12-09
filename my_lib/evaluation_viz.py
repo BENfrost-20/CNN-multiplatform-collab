@@ -430,6 +430,8 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
         with torch.no_grad():
             outputs = model(images_tensor.to(device))
             predictions = outputs.argmax(dim=1).cpu().numpy()
+            # Keep outputs on device for later probability calculation
+            outputs_device = outputs
         
         # Get captured feature maps
         if len(activations) == 0:
@@ -530,7 +532,7 @@ def visualize_decision_heatmap(model, images_tensor, original_images, idx_to_lab
             
             # Add prediction info to title
             # Convert logits to probabilities using softmax
-            probs = torch.softmax(outputs[i], dim=0)
+            probs = torch.softmax(outputs_device[i], dim=0)
             conf = probs[class_idx].cpu().numpy() * 100
             ax.set_title(f"{idx_to_label[class_idx]}\n({conf:.1f}%)", 
                         fontsize=12, fontweight='bold')
