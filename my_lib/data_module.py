@@ -504,6 +504,7 @@ def preprocess_images(
     exclude_shreks: bool = True,
     exclude_blobs: bool = False,
     remove_bg: bool = True,
+    mask_only_mode: bool = False,
     blur_ksize: int = 5,
     remove_specs: bool = True,
     tissue_threshold: float = 0.025,
@@ -544,7 +545,8 @@ def preprocess_images(
         stride: Stride for tile extraction (default: tile_size, i.e., no overlap)
         exclude_shreks: Whether to exclude shrek images
         exclude_blobs: Whether to exclude blob images
-        remove_bg: Whether to remove background (default True)
+        remove_bg: Whether to remove background (default True, ignored if mask_only_mode=True)
+        mask_only_mode: If True, skip background removal and apply ROI mask pixel-by-pixel (sets non-ROI to white)
         blur_ksize: Kernel size for Gaussian blur in background removal (default 5, must be odd)
         remove_specs: Whether to remove small isolated specs/noise (default True)
         tissue_threshold: Minimum fraction of non-background pixels to keep tile (default 0.05 = 5%)
@@ -688,8 +690,12 @@ def preprocess_images(
             else:
                 image = crop_black_borders(image, tol=10)
 
-            # Remove background
-            if remove_bg:
+            # Apply mask pixel-by-pixel OR remove background
+            if mask_only_mode and roi_mask is not None:
+                # Mask-only mode: set non-ROI pixels to white
+                image[roi_mask == 0] = 255
+            elif remove_bg:
+                # Traditional mode: remove background using HSV
                 image = remove_background(
                     image, blur_ksize=blur_ksize, remove_specs=remove_specs
                 )
