@@ -1053,20 +1053,20 @@ class TiledImageDataset(Dataset):
             self.augmentation = transforms.Compose(
                 [
                     # Geometric transforms
-                    transforms.RandomHorizontalFlip(p=0.5),
-                    transforms.RandomVerticalFlip(p=0.5),
+                    transforms.RandomHorizontalFlip(p=0.2),
+                    transforms.RandomVerticalFlip(p=0.2),
                     transforms.RandomRotation(
-                        degrees=180
+                        degrees=5
                     ),  # H&E slides can be at any angle
                     # Color augmentation (critical for histopathology - staining variations)
                     transforms.ColorJitter(
-                        brightness=0.3,  # Staining intensity variation
-                        contrast=0.3,  # Scanner/staining differences
-                        saturation=0.3,  # H&E saturation varies
-                        hue=0.02,  # Small hue shift for stain variation
+                        brightness=0.1,  # Staining intensity variation
+                        contrast=0.1,  # Scanner/staining differences
+                        saturation=0.1,  # H&E saturation varies
+                        hue=0.005,  # Small hue shift for stain variation
                     ),
                     # Advanced transforms
-                    transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.5),
+                    transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.2),
                     transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
                     transforms.RandomAffine(
                         degrees=0,
