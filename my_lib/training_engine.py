@@ -28,78 +28,80 @@ from my_lib.utils import log_metrics_to_tensorboard
 class FocalLoss(nn.Module):
     """
     Focal Loss for multi-class classification.
-    
-    Focal loss is designed to address class imbalance by down-weighting easy examples
-    and focusing on hard ones. Formula:
-        FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
-    
+
+    This implementation expects raw logits of shape (N, C) and integer targets
+    of shape (N,), with values in [0, C-1]. It is numerically stable and supports
+    optional per-class weights `alpha` of shape (C,).
+
+    The loss is defined as:
+        FL(p_t) = - alpha_t * (1 - p_t) ** gamma * log(p_t)
+
     where:
-        - p_t is the probability of the true class
-        - alpha_t is the weight for the true class (optional)
-        - gamma is the focusing parameter (typically 2.0)
-    
-    Args:
-        alpha (Optional[torch.Tensor]): Per-class weights of shape [num_classes].
-            If provided, down-weights easy examples per-class. Default: None.
-        gamma (float): Focusing parameter. Higher values down-weight easy examples more.
-            Default: 2.0.
-        reduction (str): Specifies reduction to apply: 'none', 'mean', 'sum'.
-            Default: 'mean'.
+        - p_t is the model probability for the ground-truth class
+        - alpha_t is the weight for that class (if provided)
+        - gamma is the focusing parameter (gamma >= 0)
     """
-    
     def __init__(
         self,
         alpha: Optional[torch.Tensor] = None,
         gamma: float = 2.0,
-        reduction: str = "mean"
-    ):
+        reduction: str = "mean",
+    ) -> None:
         super().__init__()
-        self.register_buffer("alpha", alpha, persistent=False)
-        self.gamma = gamma
+        if reduction not in {"none", "mean", "sum"}:
+            raise ValueError(f"Invalid reduction '{reduction}'.")
+        # alpha può essere None oppure un tensore 1D di dimensione C
+        self.register_buffer("alpha", alpha if alpha is not None else None)
+        self.gamma = float(gamma)
         self.reduction = reduction
-    
+
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """
-        Compute focal loss for multi-class classification.
-        
         Args:
-            logits (torch.Tensor): Raw model outputs of shape (N, C) where N is batch size
-                and C is number of classes.
-            targets (torch.Tensor): Ground truth class indices of shape (N,) with values
-                in [0, C-1].
-        
+            logits: Tensor of shape (N, C) with raw, unnormalized scores.
+            targets: Tensor of shape (N,) with class indices in [0, C-1].
+
         Returns:
-            torch.Tensor: Focal loss. If reduction is 'none', returns shape (N,).
-                Otherwise returns scalar.
+            Scalar loss if reduction is 'mean' or 'sum', otherwise a tensor of shape (N,).
         """
-        # Compute log softmax and softmax
-        log_probs = F.log_softmax(logits, dim=1)
-        probs = log_probs.exp()
-        
-        # Get log probability and probability of the true class
-        N = logits.size(0)
-        log_p_t = log_probs[range(N), targets]
-        p_t = probs[range(N), targets]
-        
-        # Compute focal factor: (1 - p_t)^gamma
-        focal_factor = (1 - p_t) ** self.gamma
-        
-        # Compute loss
+        if logits.ndim != 2:
+            raise ValueError(f"logits must have shape (N, C), got {logits.shape}")
+        if targets.ndim != 1:
+            raise ValueError(f"targets must have shape (N,), got {targets.shape}")
+        if logits.size(0) != targets.size(0):
+            raise ValueError(
+                f"Batch size mismatch between logits ({logits.size(0)}) and "
+                f"targets ({targets.size(0)})"
+            )
+
+        # Log-probabilities and probabilities
+        log_probs = F.log_softmax(logits, dim=1)   # (N, C)
+        probs = log_probs.exp()                    # (N, C)
+
+        # Select probabilities of the true class
+        indices = torch.arange(logits.size(0), device=logits.device)
+        log_p_t = log_probs[indices, targets]      # (N,)
+        p_t = probs[indices, targets]              # (N,)
+
+        # Focal modulation factor
+        focal_factor = (1.0 - p_t) ** self.gamma   # (N,)
+
         if self.alpha is not None:
-            # Per-class weights
-            alpha_t = self.alpha[targets]
+            if self.alpha.numel() != logits.size(1):
+                raise ValueError(
+                    f"alpha has {self.alpha.numel()} elements, "
+                    f"but logits have {logits.size(1)} classes."
+                )
+            alpha_t = self.alpha[targets]          # (N,)
             loss = -alpha_t * focal_factor * log_p_t
         else:
-            # No per-class weighting
-            loss = -focal_factor * log_p_t
-        
-        # Apply reduction
+            loss = -focal_factor * log_p_t         # (N,)
+
         if self.reduction == "mean":
             return loss.mean()
-        elif self.reduction == "sum":
+        if self.reduction == "sum":
             return loss.sum()
-        else:  # "none"
-            return loss
+        return loss
 
 
 def make_class_weights(counts):
@@ -122,28 +124,11 @@ def make_class_weights(counts):
 def make_class_weights_from_counts(class_counts: Sequence[int]) -> torch.Tensor:
     """
     Compute inverse-frequency class weights from class counts.
-    
+
     Returns weights such that:
         weight[i] = n_total / (n_classes * count[i])
-    
-    Weights are normalized so that their mean equals 1.0, making them compatible
-    with CrossEntropyLoss and FocalLoss.
-    
-    Args:
-        class_counts (Sequence[int]): Number of samples per class.
-            Example: [100, 50, 30, 20] for 4 classes.
-    
-    Returns:
-        torch.Tensor: Per-class weights of shape (num_classes,) with dtype float32.
-            Mean of weights equals 1.0.
-    
-    Example:
-        >>> counts = [1000, 500, 300, 200]  # Imbalanced classes
-        >>> weights = make_class_weights_from_counts(counts)
-        >>> print(weights)  # Higher weights for rarer classes
-        tensor([0.667, 1.333, 2.222, 3.333])
-        >>> print(weights.mean())  # Always ~1.0
-        tensor(1.0000)
+
+    Normalised so that mean(weight) == 1.0.
     """
     counts = np.asarray(class_counts, dtype=np.float32)
     weights = 1.0 / counts
@@ -213,23 +198,27 @@ def build_criterion(
     focal_gamma = hyperparams.get("focal_gamma", 2.0)
     label_smoothing = hyperparams.get("label_smoothing", 0.0)
     
-    # Compute class weights if requested
-    weights = None
-    if use_class_weights:
-        if class_counts is None:
-            raise ValueError(
-                "class_counts must be provided when use_class_weights=True"
-            )
-        weights = make_class_weights_from_counts(class_counts)
-        if device is not None:
-            weights = weights.to(device)
-    
     # Build the appropriate loss function
     if loss_type == "focal":
-        return FocalLoss(alpha=weights, gamma=focal_gamma, reduction="mean")
+        alpha = None
+        if use_class_weights and class_counts is not None:
+            alpha = make_class_weights_from_counts(class_counts)
+            if device is not None:
+                alpha = alpha.to(device)
+
+        return FocalLoss(
+            alpha=alpha,
+            gamma=focal_gamma,
+            reduction="mean",
+        )
     else:
-        # Default to CrossEntropyLoss (backward compatible)
-        return nn.CrossEntropyLoss(weight=weights, label_smoothing=label_smoothing)
+        weight = None
+        if use_class_weights and class_counts is not None:
+            weight = make_class_weights_from_counts(class_counts)
+            if device is not None:
+                weight = weight.to(device)
+
+        return nn.CrossEntropyLoss(weight=weight, label_smoothing=label_smoothing)
 
 
 def _compute_class_weights(train_loader, device):
