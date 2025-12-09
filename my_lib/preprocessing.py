@@ -267,43 +267,98 @@ def run_full_preprocessing(
     process_test: bool = True,
 ):
     """
-    Run complete preprocessing pipeline: crop borders + stain normalization.
+    Run complete preprocessing pipeline: filter + crop borders + stain normalization.
     
     Pipeline:
-    1. Crop black borders from all images -> data_preprocessed/cropped/
-    2. Apply stain normalization -> data_preprocessed/normalized/
-    3. Create train_data/ directory pointing to final processed images
-    4. (Optional) Process test_data/ with same transformations
+    1. Filter out mask images and problematic images from classification_json
+    2. Crop black borders from all images -> data_preprocessed/cropped/ (if crop_borders=True)
+    3. Apply stain normalization -> data_preprocessed/normalized/ (if stain_normalization is not None)
+    4. Create train_data/ directory pointing to final processed images
+    5. (Optional) Process test_data/ with same transformations
     
     Args:
         data_dir: Original data directory (default: "data")
         output_base_dir: Base directory for preprocessed data (default: "data_preprocessed")
-        stain_normalization: 'macenko', 'reinhard', or None
+        stain_normalization: 'macenko', 'reinhard', or None (None = just filter and copy)
         crop_borders: Whether to crop black borders first
-        classification_json: Optional JSON for filtering
+        classification_json: Optional JSON for filtering problematic images
         process_test: Whether to also process test_data (default: True)
     """
     import shutil
+    import json
     
     train_data_path = os.path.join(data_dir, "train_data")
     
-    # Step 1: Crop borders (train)
+    # Load problematic images from classification JSON
+    exclude_files = set()
+    if classification_json and os.path.exists(classification_json):
+        with open(classification_json, "r") as f:
+            classification = json.load(f)
+        shreks = set(classification.get("shreks", []))
+        blobs = set(classification.get("blobs", []))
+        exclude_files = shreks | blobs
+        print(f"\n[Preprocessing] Loaded classification report:")
+        print(f"  - Excluding {len(shreks)} shrek images")
+        print(f"  - Excluding {len(blobs)} blob images")
+    
+    # Step 1: Filter and copy clean images (excluding masks and problematic images)
+    filtered_dir = os.path.join(output_base_dir, "filtered")
+    os.makedirs(filtered_dir, exist_ok=True)
+    
+    print(f"\n{'='*60}")
+    print("STEP 1: FILTERING CLEAN IMAGES")
+    print(f"{'='*60}")
+    print(f"Input:  {train_data_path}")
+    print(f"Output: {filtered_dir}")
+    
+    all_files = [f for f in os.listdir(train_data_path) 
+                 if f.lower().endswith(('.jpg', '.png', '.jpeg', '.tiff', '.bmp'))]
+    
+    copied_count = 0
+    skipped_masks = 0
+    skipped_problematic = 0
+    
+    for filename in all_files:
+        filename_lower = filename.lower()
+        
+        # Skip mask images
+        if filename_lower.startswith('mask') or '_mask' in filename_lower:
+            skipped_masks += 1
+            continue
+        
+        # Skip problematic images from classification
+        if filename in exclude_files:
+            skipped_problematic += 1
+            continue
+        
+        # Copy clean image
+        src = os.path.join(train_data_path, filename)
+        dst = os.path.join(filtered_dir, filename)
+        shutil.copy2(src, dst)
+        copied_count += 1
+    
+    print(f"\n✓ Filtered {copied_count} clean images")
+    print(f"  - Skipped {skipped_masks} mask images")
+    print(f"  - Skipped {skipped_problematic} problematic images (shreks/blobs)")
+    
+    source_dir = filtered_dir
+    
+    # Step 2: Crop borders (train)
     if crop_borders:
         cropped_dir = os.path.join(output_base_dir, "cropped")
-        preprocess_crop_borders(train_data_path, cropped_dir, inplace=False)
+        preprocess_crop_borders(source_dir, cropped_dir, inplace=False)
         source_dir = cropped_dir
-    else:
-        source_dir = train_data_path
     
-    # Step 2: Stain normalization (train)
+    # Step 3: Stain normalization (train)
     if stain_normalization:
         normalized_dir = os.path.join(output_base_dir, "normalized")
         preprocess_stain_normalization(source_dir, normalized_dir, method=stain_normalization)
         final_dir = normalized_dir
     else:
         final_dir = source_dir
+        print(f"\n[Preprocessing] Skipping stain normalization (stain_normalization=None)")
     
-    # Step 3: Create train_data symlink/copy to final directory
+    # Step 4: Create train_data symlink/copy to final directory
     train_data_link = os.path.join(output_base_dir, "train_data")
     if os.path.exists(train_data_link):
         if os.path.islink(train_data_link):
@@ -320,14 +375,27 @@ def run_full_preprocessing(
         shutil.copytree(final_dir, train_data_link)
         print(f"\n✓ Copied preprocessed images to: {train_data_link}")
     
-    # Copy labels CSV to output directory
+    # Copy labels CSV to output directory (filter out excluded images)
     labels_src = os.path.join(data_dir, "train_labels.csv")
     labels_dst = os.path.join(output_base_dir, "train_labels.csv")
     if os.path.exists(labels_src):
-        shutil.copy2(labels_src, labels_dst)
-        print(f"✓ Copied train_labels.csv to {output_base_dir}")
+        import pandas as pd
+        df = pd.read_csv(labels_src)
+        
+        # Filter out mask images and problematic images
+        original_count = len(df)
+        df_filtered = df[
+            ~df['sample_index'].str.lower().str.startswith('mask') &
+            ~df['sample_index'].str.lower().str.contains('_mask') &
+            ~df['sample_index'].isin(exclude_files)
+        ]
+        filtered_count = len(df_filtered)
+        
+        df_filtered.to_csv(labels_dst, index=False)
+        print(f"✓ Filtered train_labels.csv: {original_count} -> {filtered_count} entries")
+        print(f"  Saved to: {output_base_dir}")
     
-    # Step 4: Process test data (if requested and exists)
+    # Step 5: Process test data (if requested and exists)
     if process_test:
         test_data_path = os.path.join(data_dir, "test_data")
         if os.path.exists(test_data_path) and os.path.isdir(test_data_path):
@@ -335,15 +403,44 @@ def run_full_preprocessing(
             print(f"PREPROCESSING TEST DATA")
             print(f"{'='*60}")
             
-            # Step 4a: Crop borders (test)
+            # Step 5a: Filter test images (only remove masks, no classification filtering)
+            test_filtered_dir = os.path.join(output_base_dir, "test_filtered")
+            os.makedirs(test_filtered_dir, exist_ok=True)
+            
+            print(f"Input:  {test_data_path}")
+            print(f"Output: {test_filtered_dir}")
+            
+            test_files = [f for f in os.listdir(test_data_path) 
+                         if f.lower().endswith(('.jpg', '.png', '.jpeg', '.tiff', '.bmp'))]
+            
+            test_copied = 0
+            test_skipped_masks = 0
+            
+            for filename in test_files:
+                filename_lower = filename.lower()
+                
+                # Skip mask images
+                if filename_lower.startswith('mask') or '_mask' in filename_lower:
+                    test_skipped_masks += 1
+                    continue
+                
+                # Copy image
+                src = os.path.join(test_data_path, filename)
+                dst = os.path.join(test_filtered_dir, filename)
+                shutil.copy2(src, dst)
+                test_copied += 1
+            
+            print(f"\n✓ Filtered {test_copied} test images (skipped {test_skipped_masks} masks)")
+            
+            test_source_dir = test_filtered_dir
+            
+            # Step 5b: Crop borders (test)
             if crop_borders:
                 test_cropped_dir = os.path.join(output_base_dir, "test_cropped")
-                preprocess_crop_borders(test_data_path, test_cropped_dir, inplace=False)
+                preprocess_crop_borders(test_source_dir, test_cropped_dir, inplace=False)
                 test_source_dir = test_cropped_dir
-            else:
-                test_source_dir = test_data_path
             
-            # Step 4b: Stain normalization (test)
+            # Step 5c: Stain normalization (test)
             if stain_normalization:
                 test_normalized_dir = os.path.join(output_base_dir, "test_normalized")
                 preprocess_stain_normalization(test_source_dir, test_normalized_dir, method=stain_normalization)
@@ -351,7 +448,7 @@ def run_full_preprocessing(
             else:
                 test_final_dir = test_source_dir
             
-            # Step 4c: Create test_data symlink/copy to final directory
+            # Step 5d: Create test_data symlink/copy to final directory
             test_data_link = os.path.join(output_base_dir, "test_data")
             if os.path.exists(test_data_link):
                 if os.path.islink(test_data_link):

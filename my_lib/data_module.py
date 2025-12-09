@@ -1942,14 +1942,11 @@ def prepare_dataloaders(
     stain_applied_offline = False
 
     # --- AUTO-PREPROCESSING (offline) ---
-    # 1) Original path: local=False + stain_normalization -> preprocess once to disk
-    # 2) New path: local=True + persist_preprocessed=True + stain_normalization -> also preprocess once to disk
+    # 1) With stain normalization: preprocess + normalize + filter
+    # 2) Without stain normalization (None): just filter and copy clean images
     should_persist = (
-        stain_normalization is not None
-        and (
-            (not local)
-            or (local and persist_preprocessed)
-        )
+        (not local)  # Always persist when local=False
+        or (local and persist_preprocessed)  # Or when explicitly requested
     )
 
     if should_persist:
@@ -1974,7 +1971,10 @@ def prepare_dataloaders(
             print("\n" + "=" * 60)
             print("AUTO-PREPROCESSING ENABLED (persisted to disk)")
             print("=" * 60)
-            print(f"Preprocessing data with {stain_normalization} normalization...")
+            if stain_normalization is not None:
+                print(f"Preprocessing data with {stain_normalization} normalization...")
+            else:
+                print("Filtering and copying clean images (no stain normalization)...")
             print("This will happen ONCE and save to disk for future speedup.\n")
 
             from my_lib.preprocessing import run_full_preprocessing
