@@ -90,12 +90,16 @@ def train_one_epoch(
 
     # Iterate through training batches
     for batch_idx, batch_data in enumerate(train_loader):
-        # Unpack batch - handle both 2-tuple (old format) and 3-tuple (new format with ROI)
-        if len(batch_data) == 3:
+        # Unpack batch - handle 2-tuple, 3-tuple, or 4-tuple formats
+        if len(batch_data) == 4:
+            inputs, targets, roi_densities, roi_masks = batch_data
+        elif len(batch_data) == 3:
             inputs, targets, roi_densities = batch_data
+            roi_masks = None
         else:
             inputs, targets = batch_data
             roi_densities = None
+            roi_masks = None
 
         # Handle both tensor inputs and list of tensors (MIL)
         if isinstance(inputs, list):
@@ -194,12 +198,16 @@ def validate_one_epoch(model, val_loader, criterion, device):
     # Disable gradient computation for validation
     with torch.no_grad():
         for batch_idx, batch_data in enumerate(val_loader):
-            # Unpack batch - handle both 2-tuple (old format) and 3-tuple (new format with ROI)
-            if len(batch_data) == 3:
+            # Unpack batch - handle 2-tuple, 3-tuple, or 4-tuple formats
+            if len(batch_data) == 4:
+                inputs, targets, roi_densities, roi_masks = batch_data
+            elif len(batch_data) == 3:
                 inputs, targets, roi_densities = batch_data
+                roi_masks = None
             else:
                 inputs, targets = batch_data
                 roi_densities = None
+                roi_masks = None
 
             # Handle both tensor inputs and list of tensors (MIL)
             if isinstance(inputs, list):

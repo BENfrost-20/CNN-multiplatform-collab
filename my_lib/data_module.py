@@ -613,96 +613,9 @@ def preprocess_images(
     if len(exclude_set) > 0:
         print(f"Exclusion set examples: {list(exclude_set)[:5]}")
 
-    # Compute mean and std if not provided
-    if mean is None or std is None:
-        print("\n=== Computing dataset mean and std ===")
-        print("Sampling up to 100 images for statistics estimation...")
-
-        # Collect statistics using Welford's online algorithm for numerical stability
-        # This avoids loading all data into memory at once
-        count = 0
-        mean_accum = np.zeros(3, dtype=np.float64)
-        m2_accum = np.zeros(3, dtype=np.float64)
-
-        max_samples = 100
-        samples_processed = 0
-
-        for _, row in tqdm(
-            labels_df.iterrows(),
-            total=min(len(labels_df), max_samples),
-            desc="Computing statistics",
-        ):
-            if samples_processed >= max_samples:
-                break
-
-            filename = row["sample_index"]
-            if filename in exclude_set:
-                continue
-
-            input_path = os.path.join(input_dir, filename)
-            if not os.path.exists(input_path):
-                continue
-
-            try:
-                # Load and preprocess image
-                image = cv2.imread(input_path)
-                if image is None:
-                    continue
-
-                image = crop_black_borders(image, tol=10)
-                if remove_bg:
-                    image = remove_background(
-                        image, blur_ksize=blur_ksize, remove_specs=remove_specs
-                    )
-                image = pad_to_divisible(image, tile_size)
-                image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-                # Extract tiles
-                h, w = image.shape[:2]
-                for y in range(0, h - tile_size + 1, stride):
-                    for x in range(0, w - tile_size + 1, stride):
-                        tile = image[y : y + tile_size, x : x + tile_size]
-                        # Normalize to [0, 1]
-                        tile_norm = tile.astype(np.float64) / 255.0
-
-                        # Welford's online algorithm for mean and variance
-                        # Process each pixel
-                        pixels = tile_norm.reshape(-1, 3)  # (H*W, 3)
-                        for pixel in pixels:
-                            count += 1
-                            delta = pixel - mean_accum
-                            mean_accum += delta / count
-                            delta2 = pixel - mean_accum
-                            m2_accum += delta * delta2
-
-                samples_processed += 1
-
-            except Exception:
-                continue
-
-        if count > 0:
-            # Compute final mean and std
-            mean = mean_accum.astype(np.float32)
-            variance = m2_accum / count
-            std = np.sqrt(variance).astype(np.float32)
-
-            # Add small epsilon to prevent division by zero
-            std = np.maximum(std, 1e-6)
-
-            print(
-                f"Computed from {count} pixels across {samples_processed} training images"
-            )
-            print(f"Mean: {mean}")
-            print(f"Std:  {std}")
-        else:
-            # Fallback to ImageNet if computation fails
-            print("Warning: Could not compute statistics, using ImageNet defaults")
-            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    else:
-        mean = np.array(mean, dtype=np.float32)
-        std = np.array(std, dtype=np.float32)
-        print(f"Using provided normalization - Mean: {mean}, Std: {std}")
+    mean = np.array(mean, dtype=np.float32)
+    std = np.array(std, dtype=np.float32)
+    print(f"Using provided normalization - Mean: {mean}, Std: {std}")
 
     # Process images
     stats = {
@@ -904,6 +817,11 @@ def preprocess_images(
             data_dict = {
                 "tiles": tiles_tensor,
                 "roi_densities": roi_densities,  # List of floats, one per tile
+                "roi_mask": roi_mask
+                if roi_mask is not None
+                else None,  # Preprocessed mask (H, W) or None
+                "orig_h": orig_h,  # Original height before padding
+                "orig_w": orig_w,  # Original width before padding
             }
             torch.save(data_dict, output_path)
             stats["processed"] += 1
@@ -1083,7 +1001,7 @@ class TiledImageDataset(Dataset):
 
         # Build samples list (only files that exist)
         self.samples = []
-        self.preloaded_data = []  # Will store (tiles, roi_densities) tuples if preloading
+        self.preloaded_data = []  # Will store (tiles, roi_densities, roi_mask) tuples if preloading
 
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
@@ -1098,17 +1016,19 @@ class TiledImageDataset(Dataset):
         if self.preload_in_memory:
             print(f"Preloading {len(self.samples)} samples into memory...")
             for i, (pt_path, _) in enumerate(self.samples):
-                data = torch.load(pt_path)
+                data = torch.load(pt_path, weights_only=False)
 
                 # Handle both old format (tensor) and new format (dict with ROI metadata)
                 if isinstance(data, dict):
                     tiles = data["tiles"]
                     roi_densities = data.get("roi_densities", [0.0] * tiles.shape[0])
+                    roi_mask = data.get("roi_mask", None)
                 else:
                     tiles = data
                     roi_densities = [0.0] * tiles.shape[0]
+                    roi_mask = None
 
-                self.preloaded_data.append((tiles, roi_densities))
+                self.preloaded_data.append((tiles, roi_densities, roi_mask))
 
                 if (i + 1) % 100 == 0:
                     print(f"  Loaded {i + 1}/{len(self.samples)} samples")
@@ -1121,16 +1041,16 @@ class TiledImageDataset(Dataset):
     def __getitem__(self, idx):
         _, label = self.samples[idx]
 
-        # Load tiles and ROI densities (from memory or disk)
+        # Load tiles, ROI densities, and ROI mask (from memory or disk)
         if self.preload_in_memory:
             # Data already in memory - just retrieve it
-            tiles, roi_densities = self.preloaded_data[idx]
+            tiles, roi_densities, roi_mask = self.preloaded_data[idx]
             # Clone to avoid modifying cached data during augmentation
             tiles = tiles.clone()
         else:
             # Load from disk
             pt_path = self.samples[idx][0]
-            data = torch.load(pt_path)
+            data = torch.load(pt_path, weights_only=False)
 
             # Handle both old format (tensor) and new format (dict with ROI metadata)
             if isinstance(data, dict):
@@ -1138,10 +1058,14 @@ class TiledImageDataset(Dataset):
                 roi_densities = data.get(
                     "roi_densities", [0.0] * tiles.shape[0]
                 )  # Default to 0.0 if missing
+                roi_mask = data.get(
+                    "roi_mask", None
+                )  # Preprocessed mask (H, W) or None
             else:
                 # Backward compatibility: old format is just the tensor
                 tiles = data
                 roi_densities = [0.0] * tiles.shape[0]  # No ROI info in old format
+                roi_mask = None
 
         # Apply aggressive augmentation during training
         if (
@@ -1157,8 +1081,8 @@ class TiledImageDataset(Dataset):
                 augmented_tiles.append(augmented_tile)
             tiles = torch.stack(augmented_tiles, dim=0)
 
-        # Return tiles, label, and ROI densities
-        return tiles, label, roi_densities
+        # Return tiles, label, ROI densities, and ROI mask
+        return tiles, label, roi_densities, roi_mask
 
     @property
     def targets(self):
@@ -1168,7 +1092,7 @@ class TiledImageDataset(Dataset):
     def get_tile_info(self, idx: int) -> dict:
         """Get tiling information for a specific sample."""
         pt_path, _ = self.samples[idx]
-        data = torch.load(pt_path)
+        data = torch.load(pt_path, weights_only=False)
 
         # Handle both old format (tensor) and new format (dict)
         if isinstance(data, dict):
@@ -1198,11 +1122,13 @@ def tiled_collate_fn(batch):
         tiles_list: List of (N_tiles, 3, 224, 224) tensors
         labels: Tensor of labels
         roi_densities_list: List of ROI density lists (one list per sample)
+        roi_masks_list: List of ROI masks (H, W) numpy arrays or None
     """
     tiles_list = [item[0] for item in batch]
     labels = torch.tensor([item[1] for item in batch])
     roi_densities_list = [item[2] for item in batch]
-    return tiles_list, labels, roi_densities_list
+    roi_masks_list = [item[3] for item in batch]
+    return tiles_list, labels, roi_densities_list, roi_masks_list
 
 
 # =============================================================================
