@@ -62,19 +62,37 @@ def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_thre
 # Color Normalization (Macenko & Reinhard)
 # =============================================================================
 
+# Check for XLA/TPU
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    XLA_AVAILABLE = True
+except ImportError:
+    XLA_AVAILABLE = False
+    xm = None
+
+
+def _is_xla_device(device) -> bool:
+    """Check if device is TPU/XLA."""
+    if device is None:
+        return False
+    device_str = str(device).lower()
+    return 'xla' in device_str or 'tpu' in device_str
+
 
 class MacenkoNormalizerGPU:
     """
     GPU-accelerated Macenko stain normalization using PyTorch.
     
-    This version runs on GPU/TPU for faster batch preprocessing.
-    Falls back to CPU if no accelerator is available.
+    This version runs on GPU for faster batch preprocessing.
+    Note: TPU/XLA is not supported for Macenko due to SVD/lstsq operations.
+    For TPU, use CPU multiprocessing instead.
     """
     
     def __init__(self, device=None, target_stains=None):
         """
         Args:
-            device: torch.device (cuda, mps, xla, or cpu). Auto-detected if None.
+            device: torch.device (cuda, mps, or cpu). TPU falls back to CPU.
             target_stains: Target stain vectors (2x3 matrix)
         """
         if device is None:
@@ -84,6 +102,12 @@ class MacenkoNormalizerGPU:
                 device = torch.device("mps")
             else:
                 device = torch.device("cpu")
+        
+        # TPU/XLA doesn't support SVD and lstsq - fall back to CPU
+        if _is_xla_device(device):
+            print("[MacenkoNormalizerGPU] TPU detected - using CPU for Macenko (SVD not supported on XLA)")
+            device = torch.device("cpu")
+        
         self.device = device
         
         # Default target stain matrix (H&E reference)
@@ -175,8 +199,11 @@ class MacenkoNormalizerGPU:
             # Calculate concentrations via least squares
             concentrations = torch.linalg.lstsq(stain_matrix.T, OD.T).solution.T
             
-            # Normalize concentrations
-            max_conc = torch.quantile(concentrations, 0.99, dim=0)
+            # Normalize concentrations - use kthvalue instead of quantile for better compatibility
+            k = max(1, int(concentrations.shape[0] * 0.99))
+            max_conc_0 = torch.kthvalue(concentrations[:, 0], k).values
+            max_conc_1 = torch.kthvalue(concentrations[:, 1], k).values
+            max_conc = torch.stack([max_conc_0, max_conc_1])
             max_conc = torch.where(max_conc == 0, torch.ones_like(max_conc), max_conc)
             concentrations = concentrations / max_conc
             
@@ -220,13 +247,14 @@ class ReinhardNormalizerGPU:
     """
     GPU-accelerated Reinhard color normalization using PyTorch.
     
-    This version runs on GPU/TPU for faster batch preprocessing.
+    This version runs on GPU for faster batch preprocessing.
+    Note: TPU/XLA may have issues with matrix inverse - falls back to CPU if needed.
     """
     
     def __init__(self, device=None, target_means=None, target_stds=None):
         """
         Args:
-            device: torch.device (cuda, mps, xla, or cpu). Auto-detected if None.
+            device: torch.device (cuda, mps, or cpu). TPU falls back to CPU.
             target_means: Target LAB means [L, A, B]
             target_stds: Target LAB stds [L, A, B]
         """
@@ -237,6 +265,12 @@ class ReinhardNormalizerGPU:
                 device = torch.device("mps")
             else:
                 device = torch.device("cpu")
+        
+        # TPU/XLA may have issues with linalg.inv - fall back to CPU
+        if _is_xla_device(device):
+            print("[ReinhardNormalizerGPU] TPU detected - using CPU for Reinhard (linalg.inv not supported on XLA)")
+            device = torch.device("cpu")
+        
         self.device = device
         
         # Default target statistics
@@ -256,6 +290,9 @@ class ReinhardNormalizerGPU:
         ], dtype=torch.float32, device=self.device)
         
         self.xyz_ref = torch.tensor([0.95047, 1.0, 1.08883], dtype=torch.float32, device=self.device)
+        
+        # Pre-compute inverse matrix for efficiency
+        self.xyz_to_rgb = torch.linalg.inv(self.rgb_to_xyz)
     
     def _rgb_to_lab(self, rgb: torch.Tensor) -> torch.Tensor:
         """Convert RGB (B, C, H, W) to LAB color space."""
@@ -307,9 +344,8 @@ class ReinhardNormalizerGPU:
         
         xyz = torch.stack([x, y, z], dim=-1) * self.xyz_ref
         
-        # XYZ to RGB
-        xyz_to_rgb = torch.linalg.inv(self.rgb_to_xyz)
-        rgb_hwc = torch.matmul(xyz, xyz_to_rgb.T)
+        # XYZ to RGB (use pre-computed inverse)
+        rgb_hwc = torch.matmul(xyz, self.xyz_to_rgb.T)
         rgb_hwc = torch.clamp(rgb_hwc, 0, 1)
         
         return rgb_hwc.permute(0, 3, 1, 2)  # (B, C, H, W)
@@ -607,7 +643,12 @@ def preprocess_dataset_gpu(
     GPU-accelerated batch preprocessing of the entire dataset.
     
     This function processes images in batches on GPU, which is much faster
-    than CPU-based per-image normalization. Ideal for TPU/GPU environments.
+    than CPU-based per-image normalization.
+    
+    Note: TPU/XLA is NOT supported for stain normalization due to unsupported
+    operations (SVD, lstsq, linalg.inv). If TPU is detected, the normalizer
+    will automatically fall back to CPU for the normalization operations.
+    For TPU environments, consider using CPU multiprocessing instead.
     
     Args:
         input_dir: Directory containing input images
@@ -615,7 +656,7 @@ def preprocess_dataset_gpu(
         method: 'macenko' or 'reinhard'
         batch_size: Number of images per batch (adjust based on GPU memory)
         img_size: Target image size for resizing
-        device: torch.device (auto-detected if None)
+        device: torch.device (auto-detected if None). TPU falls back to CPU.
         num_workers: Number of workers for data loading
     
     Example:
@@ -638,6 +679,11 @@ def preprocess_dataset_gpu(
             device = torch.device("mps")
         else:
             device = torch.device("cpu")
+    
+    # Warn if TPU is detected
+    if _is_xla_device(device):
+        print("[GPU Preprocessing] WARNING: TPU/XLA detected. Stain normalization will use CPU.")
+        print("[GPU Preprocessing] For better performance on TPU, use CPU multiprocessing instead.")
     
     print(f"[GPU Preprocessing] Using device: {device}")
     print(f"[GPU Preprocessing] Method: {method}, Batch size: {batch_size}")
@@ -731,6 +777,124 @@ def preprocess_dataset_gpu(
     
     print(f"[GPU Preprocessing] ✓ Processed {processed}/{total_images} images")
     print(f"[GPU Preprocessing] Output saved to: {output_dir}")
+    
+    return processed
+
+
+def preprocess_dataset_multiprocessing(
+    input_dir: str,
+    output_dir: str,
+    method: str = 'macenko',
+    img_size: int = 352,
+    num_workers: int = None,
+):
+    """
+    CPU multiprocessing-based batch preprocessing of the entire dataset.
+    
+    This is the recommended approach for TPU environments since TPU doesn't
+    support the linear algebra operations required for stain normalization.
+    Uses all available CPU cores for parallel processing.
+    
+    Args:
+        input_dir: Directory containing input images
+        output_dir: Directory to save normalized images
+        method: 'macenko' or 'reinhard'
+        img_size: Target image size for resizing
+        num_workers: Number of parallel workers (default: all CPU cores)
+    
+    Example:
+        preprocess_dataset_multiprocessing(
+            input_dir='data/train_data',
+            output_dir='data_preprocessed/train_data',
+            method='macenko',
+            num_workers=8
+        )
+    """
+    import os
+    from multiprocessing import Pool, cpu_count
+    from functools import partial
+    
+    if num_workers is None:
+        num_workers = cpu_count()
+    
+    print(f"[CPU Preprocessing] Using {num_workers} workers")
+    print(f"[CPU Preprocessing] Method: {method}")
+    
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Get list of images
+    image_files = [f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.bmp'))]
+    total_images = len(image_files)
+    
+    print(f"[CPU Preprocessing] Found {total_images} images to process")
+    
+    # Initialize CPU normalizer (will be pickled for workers)
+    if method == 'macenko':
+        normalizer_class = MacenkoNormalizer
+    elif method == 'reinhard':
+        normalizer_class = ReinhardNormalizer
+    else:
+        raise ValueError(f"Unknown method: {method}")
+    
+    def process_single_image(fname, input_dir, output_dir, img_size, normalizer_class):
+        """Process a single image (worker function)."""
+        try:
+            # Create normalizer in worker process
+            normalizer = normalizer_class()
+            
+            img_path = os.path.join(input_dir, fname)
+            img = cv2.imread(img_path)
+            if img is None:
+                return (fname, False, "Could not read image")
+            
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            
+            # Resize if needed
+            if img.shape[0] != img_size or img.shape[1] != img_size:
+                img = cv2.resize(img, (img_size, img_size), interpolation=cv2.INTER_AREA)
+            
+            # Normalize
+            img_normalized = normalizer.normalize(img)
+            
+            # Save
+            out_path = os.path.join(output_dir, fname)
+            img_out = cv2.cvtColor(img_normalized, cv2.COLOR_RGB2BGR)
+            cv2.imwrite(out_path, img_out)
+            
+            return (fname, True, None)
+        except Exception as e:
+            return (fname, False, str(e))
+    
+    # Create partial function with fixed arguments
+    worker_fn = partial(
+        process_single_image,
+        input_dir=input_dir,
+        output_dir=output_dir,
+        img_size=img_size,
+        normalizer_class=normalizer_class
+    )
+    
+    # Process in parallel
+    processed = 0
+    failed = 0
+    with Pool(num_workers) as pool:
+        results = list(tqdm(
+            pool.imap(worker_fn, image_files),
+            total=total_images,
+            desc="Processing images"
+        ))
+    
+    for fname, success, error in results:
+        if success:
+            processed += 1
+        else:
+            failed += 1
+            if error:
+                print(f"Warning: Failed to process {fname}: {error}")
+    
+    print(f"[CPU Preprocessing] ✓ Processed {processed}/{total_images} images ({failed} failed)")
+    print(f"[CPU Preprocessing] Output saved to: {output_dir}")
     
     return processed
 
