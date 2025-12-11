@@ -22,28 +22,14 @@ from tqdm import tqdm
 def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_threshold=1e-3):
     """
     Detect residual uniform borders in a tensor image [C,H,W].
-    
-    Checks the four outer bands (top, bottom, left, right) and computes their
-    per-channel standard deviation. If any edge band has std < std_threshold,
-    logs a warning.
-    
-    This is useful for debugging: call only when DEBUG_BORDERS=1 is set.
-    
-    Args:
-        image_tensor: Tensor of shape [C, H, W], values in [0, 1] or [0, 255]
-        sample_idx: Optional sample index for logging
-        edge_width: Width of edge band to check (pixels)
-        std_threshold: If std < this, consider edge uniform
+    Checks the four outer bands (top, bottom, left, right).
     """
     if os.getenv("DEBUG_BORDERS", "0") != "1":
-        return  # Skip if not debugging
+        return
     
     if image_tensor.ndim != 3:
         return
     
-    c, h, w = image_tensor.shape
-    
-    # Check all four edges
     edges = {
         "top": image_tensor[:, :edge_width, :],
         "bottom": image_tensor[:, -edge_width:, :],
@@ -62,28 +48,11 @@ def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_thre
 # Color Normalization (Macenko & Reinhard)
 # =============================================================================
 
-
 class MacenkoNormalizer:
     """
     Macenko stain normalization for H&E histopathology images.
-    
-    Reference: Macenko et al. "A method for normalizing histology slides for 
-    quantitative analysis", 2009
-    
-    This method:
-    1. Converts RGB to optical density (OD) space
-    2. Separates H&E stains using SVD in OD space
-    3. Normalizes stain concentrations to match a reference image
-    4. Reconstructs RGB image from normalized stains
     """
-    
     def __init__(self, target_concentrations=None, target_stains=None):
-        """
-        Args:
-            target_concentrations: Target stain concentrations (HxW, 2)
-            target_stains: Target stain vectors (2x3 matrix)
-        """
-        # Default target values (from a reference H&E image)
         if target_stains is None:
             self.target_stains = np.array([
                 [0.5626, 0.2159, 0.7201],  # Hematoxylin
@@ -98,35 +67,18 @@ class MacenkoNormalizer:
             self.target_concentrations = target_concentrations
     
     def normalize(self, img, luminosity_threshold=0.8):
-        """
-        Normalize an H&E image using Macenko method.
-        
-        Args:
-            img: RGB image (numpy array, uint8, HxWx3)
-            luminosity_threshold: Threshold for tissue detection (default: 0.8)
-            
-        Returns:
-            Normalized RGB image (uint8, HxWx3)
-        """
-        # Convert to float [0, 1]
         img = img.astype(np.float32) / 255.0
-        
-        # Reshape to pixels x channels
         h, w, c = img.shape
         img_flat = img.reshape(-1, 3)
         
-        # Remove background (bright pixels)
         luminosity = np.sqrt(np.sum(img_flat ** 2, axis=1))
         tissue_mask = luminosity < luminosity_threshold
         img_tissue = img_flat[tissue_mask]
         
-        if len(img_tissue) < 100:  # Not enough tissue pixels
+        if len(img_tissue) < 100:
             return (img * 255).astype(np.uint8)
         
-        # Convert to optical density (OD)
         OD = -np.log(img_tissue + 1e-6)
-        
-        # Remove transparent pixels (low OD)
         OD_threshold = 0.15
         OD_mask = np.all(OD > OD_threshold, axis=1)
         OD_tissue = OD[OD_mask]
@@ -134,53 +86,36 @@ class MacenkoNormalizer:
         if len(OD_tissue) < 100:
             return (img * 255).astype(np.uint8)
         
-        # Compute eigenvectors (stain directions) using SVD
         try:
             U, s, Vt = np.linalg.svd(OD_tissue.T, full_matrices=False)
-            # U contains the stain directions (3 x num_components)
-            # We need the first 2 stain directions
-            stain_directions = U[:, :2]  # Shape: (3, 2)
-            
-            # Project onto first 2 principal components
-            proj = np.dot(OD_tissue, stain_directions)  # (n_pixels, 3) @ (3, 2) = (n_pixels, 2)
-            
-            # Find robust extremes (angle-based)
+            stain_directions = U[:, :2]
+            proj = np.dot(OD_tissue, stain_directions)
             angles = np.arctan2(proj[:, 1], proj[:, 0])
             angle_sorted_indices = np.argsort(angles)
             
-            # Get pixels at 1st and 99th percentile by index
             min_idx_pos = int(len(angles) * 0.01)
             max_idx_pos = int(len(angles) * 0.99)
             min_vec = OD_tissue[angle_sorted_indices[min_idx_pos]]
             max_vec = OD_tissue[angle_sorted_indices[max_idx_pos]]
             
-            # Normalize stain vectors
             stain_matrix = np.array([min_vec, max_vec])
             stain_matrix = stain_matrix / np.linalg.norm(stain_matrix, axis=1, keepdims=True)
             
-            # Ensure H is first (more robust)
             if stain_matrix[0, 0] < stain_matrix[1, 0]:
                 stain_matrix = stain_matrix[[1, 0], :]
             
         except np.linalg.LinAlgError:
             return (img * 255).astype(np.uint8)
         
-        # Calculate concentrations
         concentrations = np.linalg.lstsq(stain_matrix.T, OD.T, rcond=None)[0].T
-        
-        # Normalize concentrations
         max_concentrations = np.percentile(concentrations, 99, axis=0)
         max_concentrations[max_concentrations == 0] = 1.0
         concentrations = concentrations / max_concentrations
         
-        # Apply target stain matrix and concentrations
         OD_normalized = np.dot(concentrations, self.target_stains)
-        
-        # Convert back to RGB
         img_normalized = np.exp(-OD_normalized)
         img_normalized = np.clip(img_normalized, 0, 1)
         
-        # Reconstruct full image
         result = np.ones((h * w, 3))
         result[tissue_mask] = img_normalized
         result = result.reshape(h, w, 3)
@@ -191,266 +126,129 @@ class MacenkoNormalizer:
 class ReinhardNormalizer:
     """
     Reinhard color normalization for histopathology images.
-    
-    Reference: Reinhard et al. "Color transfer between images", 2001
-    
-    This method:
-    1. Converts RGB to LAB color space
-    2. Normalizes mean and std of each channel to match reference
-    3. Converts back to RGB
     """
-    
     def __init__(self, target_means=None, target_stds=None):
-        """
-        Args:
-            target_means: Target LAB means [L, A, B] (default: typical H&E)
-            target_stds: Target LAB stds [L, A, B] (default: typical H&E)
-        """
-        # Default target statistics (from reference H&E images)
         if target_means is None:
             self.target_means = np.array([70.0, 0.0, 0.0])
         else:
             self.target_means = np.array(target_means)
-            
         if target_stds is None:
             self.target_stds = np.array([10.0, 10.0, 10.0])
         else:
             self.target_stds = np.array(target_stds)
     
     def normalize(self, img):
-        """
-        Normalize an image using Reinhard method.
-        
-        Args:
-            img: RGB image (numpy array, uint8, HxWx3)
-            
-        Returns:
-            Normalized RGB image (uint8, HxWx3)
-        """
-        # Convert to LAB
         img_lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
-        
-        # Calculate statistics
         img_means = np.mean(img_lab, axis=(0, 1))
         img_stds = np.std(img_lab, axis=(0, 1))
-        
-        # Avoid division by zero
         img_stds[img_stds == 0] = 1.0
-        
-        # Normalize
         img_normalized = (img_lab - img_means) / img_stds
         img_normalized = img_normalized * self.target_stds + self.target_means
-        
-        # Clip to valid LAB range
         img_normalized = np.clip(img_normalized, 0, 255).astype(np.uint8)
-        
-        # Convert back to RGB
-        img_rgb = cv2.cvtColor(img_normalized, cv2.COLOR_LAB2RGB)
-        
-        return img_rgb
+        return cv2.cvtColor(img_normalized, cv2.COLOR_LAB2RGB)
 
 
 class StainNormalizationTransform(A.ImageOnlyTransform):
     """
     Albumentations-compatible transform for stain normalization.
-    
-    Can use either Macenko or Reinhard method.
     """
-    
     def __init__(self, method='macenko', always_apply=False, p=1.0):
-        """
-        Args:
-            method: 'macenko' or 'reinhard'
-            always_apply: Always apply transform
-            p: Probability of applying transform
-        """
         super(StainNormalizationTransform, self).__init__(always_apply, p)
-        
         if method == 'macenko':
             self.normalizer = MacenkoNormalizer()
         elif method == 'reinhard':
             self.normalizer = ReinhardNormalizer()
         else:
             raise ValueError(f"Unknown method: {method}. Use 'macenko' or 'reinhard'")
-        
         self.method = method
     
     def apply(self, img, **params):
-        """Apply stain normalization to image."""
         return self.normalizer.normalize(img)
 
 
-def split_export_and_grid_labeled(input_dir, output_root="data/final_dataset_split"):
+# =============================================================================
+# Transforms
+# =============================================================================
+
+def get_train_transforms(
+    img_size: int = 512,
+    mean: list = None,
+    std: list = None,
+    stain_normalization: str = None,
+    local: bool = False,
+    augment: bool = True,
+):
     """
-    Classifies images into three categories based on color analysis and exports them.
-    
-    This function:
-    1. Analyzes each image in the input directory using HSV color thresholds
-    2. Classifies images as "clean_imgs", "shreks" (problematic greenish/brown images), 
-       or "blobs" (neon green artifacts)
-    3. Copies classified images to separate output directories
-    4. Generates visual grid overlays with image IDs for manual review
-    5. Exports a JSON report with all classifications
-    
-    Color detection uses HSV ranges:
-    - Neon blobs: Bright green (H: 35-90, S: 100-255, V: 100-255)
-    - Swamp shrek: Muddy green (H: 25-100, S: 30-255, V: 20-255)
-    - Sunset shrek: Orange-brown (H: 15-35, S: 50-255, V: 50-255)
-    
-    Args:
-        input_dir: Path to folder containing images to classify
-        output_root: Path where classified images and grids will be saved (default: "data/final_dataset_split")
-    
-    Returns:
-        None (output saved to disk)
+    Create Albumentations transform pipeline for training data.
     """
-    # 1. Setup Data Structures
-    categories = {"clean_imgs": [], "shreks": [], "blobs": []}
-    json_report = {"clean_imgs": [], "shreks": [], "blobs": []}
+    if not augment:
+        return get_val_transforms(
+            img_size=img_size, mean=mean, std=std, 
+            stain_normalization=stain_normalization, local=local
+        )
 
-    for cat in categories:
-        os.makedirs(os.path.join(output_root, cat), exist_ok=True)
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]
+    if std is None:
+        std = [0.229, 0.224, 0.225]
 
-    print(f"Scanning {input_dir}...")
-
-    files = [
-        f
-        for f in os.listdir(input_dir)
-        if f.lower().endswith((".jpg", ".png", ".jpeg"))
-        and not f.lower().startswith("mask")
+    transforms_list = [
+        A.RandomResizedCrop(size=(img_size, img_size), scale=(0.85, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
     ]
+    
+    if local and stain_normalization in ['macenko', 'reinhard']:
+        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
 
-    skipped_count = 0
-    for filename in files:
-        filepath = os.path.join(input_dir, filename)
-        img = cv2.imread(filepath)
-        if img is None:
-            print(f"Warning: Could not read image {filepath}, skipping.")
-            skipped_count += 1
-            continue
+    transforms_list.extend([
+        A.HorizontalFlip(p=0.5),
+        A.VerticalFlip(p=0.5),
+        A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=20, p=0.5),
+        A.RandomBrightnessContrast(p=0.5),
+        A.HueSaturationValue(p=0.3),
+        A.GaussianBlur(blur_limit=(3, 5), p=0.2),
+        A.CoarseDropout(
+            max_holes=1, max_height=int(0.1*img_size), max_width=int(0.1*img_size),
+            min_holes=1, min_height=16, min_width=16, p=0.3
+        ),
+        A.GaussNoise(p=0.2),
+        A.Normalize(mean=mean, std=std),
+        ToTensorV2(),
+    ])
+    return A.Compose(transforms_list)
 
-        h, w = img.shape[:2]
-        total_pixels = h * w
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
 
-        # --- MASKS ---
-        # 1. Neon Blob
-        lower_neon = np.array([35, 100, 100])
-        upper_neon = np.array([90, 255, 255])
-        mask_neon = cv2.inRange(hsv, lower_neon, upper_neon)
+def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
+                      stain_normalization: str = None, local: bool = False):
+    if mean is None:
+        mean = [0.485, 0.456, 0.406]
+    if std is None:
+        std = [0.229, 0.224, 0.225]
 
-        # 2. Swamp Shrek
-        lower_swamp = np.array([25, 30, 20])
-        upper_swamp = np.array([100, 255, 255])
-        mask_swamp = cv2.inRange(hsv, lower_swamp, upper_swamp)
+    transforms_list = [
+        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+    ]
+    
+    if local and stain_normalization in ['macenko', 'reinhard']:
+        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
+    
+    transforms_list.extend([
+        A.Normalize(mean=mean, std=std),
+        ToTensorV2(),
+    ])
+    return A.Compose(transforms_list)
 
-        # 3. Sunset Shrek
-        lower_sunset = np.array([15, 50, 50])
-        upper_sunset = np.array([35, 255, 255])
-        mask_sunset = cv2.inRange(hsv, lower_sunset, upper_sunset)
 
-        # --- RATIOS ---
-        neon_ratio = cv2.countNonZero(mask_neon) / total_pixels
-        swamp_ratio = cv2.countNonZero(mask_swamp) / total_pixels
-        sunset_ratio = cv2.countNonZero(mask_sunset) / total_pixels
-
-        # --- CLASSIFICATION ---
-        target_cat = "clean_imgs"
-
-        if neon_ratio > 0.005:
-            target_cat = "blobs"
-        elif swamp_ratio > 0.01 or sunset_ratio > 0.01:
-            target_cat = "shreks"
-
-        categories[target_cat].append(filepath)
-        json_report[target_cat].append(filename)
-        shutil.copy2(filepath, os.path.join(output_root, target_cat, filename))
-
-    # --- EXPORT JSON ---
-    json_path = os.path.join(output_root, "classification_report.json")
-    with open(json_path, "w") as f:
-        json.dump(json_report, f, indent=4)
-    print(f"\n[JSON] Exported file list to: {json_path}")
-
-    # --- GENERATE LABELED GRIDS ---
-    print("--- Generating Visual Grids with ID Labels ---")
-    BATCH_SIZE = 25
-
-    def save_grid_with_labels(paths, out_name):
-        canvas = np.zeros((1500, 1500, 3), dtype=np.uint8)
-
-        for i, p in enumerate(paths[:25]):
-            im = cv2.imread(p)
-            if im is None:
-                continue
-            im = cv2.resize(im, (300, 300))
-
-            # --- EXTRACT ID FROM FILENAME ---
-            filename = os.path.basename(p)
-            # Removes extension (e.g. "image_123.jpg" -> "image_123")
-            text_id = os.path.splitext(filename)[0]
-
-            # --- DRAW TEXT ---
-            # Font settings
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            # Scale down if ID is very long
-            scale = 0.7 if len(text_id) > 10 else 1.0
-            thick = 2
-            pos = (10, 40)
-
-            # Black Outline
-            cv2.putText(im, text_id, pos, font, scale, (0, 0, 0), thick + 2)
-            # White Text
-            cv2.putText(im, text_id, pos, font, scale, (255, 255, 255), thick)
-
-            # Paste
-            r, c = i // 5, i % 5
-            canvas[r * 300 : (r + 1) * 300, c * 300 : (c + 1) * 300] = im
-
-        cv2.imwrite(out_name, canvas)
-
-    for cat, paths in categories.items():
-        if not paths:
-            continue
-        num_grids = math.ceil(len(paths) / BATCH_SIZE)
-        for i in range(num_grids):
-            batch_paths = paths[i * BATCH_SIZE : (i + 1) * BATCH_SIZE]
-
-            save_grid_with_labels(
-                batch_paths, os.path.join(output_root, cat, f"grid_{i:03d}.jpg")
-            )
-
-    print(f"Done! All results in '{output_root}'")
-    if skipped_count > 0:
-        print(f"Note: {skipped_count} images were skipped due to read errors.")
-
+# =============================================================================
+# Helper Utilities
+# =============================================================================
 
 def make_split(train_ds, val_pct):
-    """
-    Performs stratified train-validation split on a dataset.
-    
-    Uses StratifiedShuffleSplit to ensure that the class distribution is preserved
-    in both train and validation sets. This is important for imbalanced datasets.
-    
-    Args:
-        train_ds: PyTorch Dataset object with 'targets' or 'labels' attribute
-        val_pct: Validation percentage (e.g., 0.2 for 20%)
-    
-    Returns:
-        Tuple of (train_subset, val_subset) as PyTorch Subset objects
-    
-    Raises:
-        AttributeError: If dataset doesn't have 'targets' or 'labels' attribute
-    """
-    # Extract targets/labels from the dataset
     if hasattr(train_ds, "targets"):
         targets = train_ds.targets
     elif hasattr(train_ds, "labels"):
         targets = train_ds.labels
     else:
-        raise AttributeError(
-            "Dataset must have 'targets' or 'labels' attribute for stratified split."
-        )
+        raise AttributeError("Dataset must have 'targets' or 'labels' attribute for stratified split.")
 
     indices = list(range(len(train_ds)))
     sss = StratifiedShuffleSplit(n_splits=1, test_size=val_pct, random_state=42)
@@ -461,28 +259,8 @@ def make_split(train_ds, val_pct):
 
 
 def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
-    """
-    Creates an optimized PyTorch DataLoader with performance configurations.
-    
-    Automatically configures the number of worker processes based on CPU availability
-    and enables GPU memory pinning for faster data transfer.
-    
-    Args:
-        ds: PyTorch Dataset or Subset to load
-        batch_size: Number of samples per batch
-        shuffle: Whether to shuffle data (usually True for training)
-        drop_last: Whether to drop incomplete final batch
-    
-    Returns:
-        DataLoader object with optimized settings
-    """
-    
-    # Determine optimal number of workers (0 for Windows, CPU count for Unix)
     import os
     num_workers = 0 if os.name == 'nt' else min(4, os.cpu_count() or 1)
-
-    # Build kwargs conditionally to avoid prefetch_factor error when num_workers=0
-    # shuffle must be False when a sampler is provided to avoid PyTorch errors
     loader_kwargs = {
         "dataset": ds,
         "batch_size": batch_size,
@@ -493,37 +271,96 @@ def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
         "pin_memory": True,
     }
     if num_workers > 0:
-        loader_kwargs["prefetch_factor"] = 4  # Load 4 batches ahead
-
+        loader_kwargs["prefetch_factor"] = 4
     return DataLoader(**loader_kwargs)
 
 
 # =============================================================================
-# Custom Dataset with Albumentations
+# Dataset Classes
 # =============================================================================
+
+class CaccolaOverlay:
+    """Data augmentation class that overlays Shrek cutout."""
+    def __init__(self, caccola_path: str = "caccola.png", scale_range: tuple = (0.1, 0.3), p: float = 0.5):
+        self.caccola_path = caccola_path
+        self.scale_range = scale_range
+        self.p = p
+        self.caccola = None
+        if os.path.exists(caccola_path):
+            self.caccola = cv2.imread(caccola_path, cv2.IMREAD_UNCHANGED)
+            if self.caccola is not None and self.caccola.shape[2] == 4:
+                self.caccola = cv2.cvtColor(self.caccola, cv2.COLOR_BGRA2RGBA)
+            print(f"Loaded caccola overlay from {caccola_path}")
+        else:
+            print(f"Warning: caccola.png not found at {caccola_path}")
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        if self.caccola is None or random.random() > self.p:
+            return img
+
+        img_h, img_w = img.shape[:2]
+        caccola_h, caccola_w = self.caccola.shape[:2]
+        scale = random.uniform(*self.scale_range)
+        target_size = int(min(img_h, img_w) * scale)
+
+        aspect = caccola_w / caccola_h
+        if aspect > 1:
+            new_w = target_size
+            new_h = int(target_size / aspect)
+        else:
+            new_h = target_size
+            new_w = int(target_size * aspect)
+        new_w = max(10, new_w)
+        new_h = max(10, new_h)
+
+        caccola_resized = cv2.resize(self.caccola, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        angle = random.uniform(0, 360)
+        center = (new_w // 2, new_h // 2)
+        rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+
+        cos = abs(rotation_matrix[0, 0])
+        sin = abs(rotation_matrix[0, 1])
+        new_w_rot = int(new_h * sin + new_w * cos)
+        new_h_rot = int(new_h * cos + new_w * sin)
+        rotation_matrix[0, 2] += (new_w_rot - new_w) / 2
+        rotation_matrix[1, 2] += (new_h_rot - new_h) / 2
+
+        caccola_rotated = cv2.warpAffine(
+            caccola_resized, rotation_matrix, (new_w_rot, new_h_rot),
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0)
+        )
+
+        rot_h, rot_w = caccola_rotated.shape[:2]
+        max_x = img_w - rot_w // 2
+        max_y = img_h - rot_h // 2
+        min_x = -rot_w // 2
+        min_y = -rot_h // 2
+        x = random.randint(min_x, max(min_x, max_x))
+        y = random.randint(min_y, max(min_y, max_y))
+
+        img_result = img.copy()
+        x1_img, y1_img = max(0, x), max(0, y)
+        x2_img, y2_img = min(img_w, x + rot_w), min(img_h, y + rot_h)
+        x1_cac, y1_cac = max(0, -x), max(0, -y)
+        x2_cac = x1_cac + (x2_img - x1_img)
+        y2_cac = y1_cac + (y2_img - y1_img)
+
+        if x2_img > x1_img and y2_img > y1_img:
+            try:
+                roi = img_result[y1_img:y2_img, x1_img:x2_img]
+                caccola_region = caccola_rotated[y1_cac:y2_cac, x1_cac:x2_cac]
+                if roi.shape[:2] == caccola_region.shape[:2] and caccola_region.shape[2] == 4:
+                    alpha = caccola_region[:, :, 3:4] / 255.0
+                    rgb = caccola_region[:, :, :3]
+                    blended = (1 - alpha) * roi + alpha * rgb
+                    img_result[y1_img:y2_img, x1_img:x2_img] = blended.astype(np.uint8)
+            except (IndexError, ValueError):
+                pass
+        return img_result
 
 
 class FilteredImageDataset(Dataset):
-    """
-    Custom PyTorch Dataset for loading and preprocessing histopathology images.
-    
-    This dataset:
-    1. Filters out problematic "shrek" images based on a JSON classification report
-    2. Removes black borders/padding from images using contour detection
-    3. Applies optional caccola overlay augmentation (Shrek cutout) for training
-    4. Applies Albumentations transforms (resize, normalize, tensorize)
-    5. Provides stratified splitting by returning targets for class preservation
-    
-    Usage:
-        dataset = FilteredImageDataset(
-            data_dir='data/train_data',
-            labels_csv='data/train_labels.csv',
-            classification_json='classification_report.json',
-            transform=train_transform,
-            exclude_shreks=True
-        )
-    """
-
+    """Custom PyTorch Dataset for loading and preprocessing."""
     def __init__(
         self,
         data_dir: str,
@@ -536,25 +373,12 @@ class FilteredImageDataset(Dataset):
         blob_filenames: set = None,
         skip_crop_borders: bool = False,
     ):
-        """
-        Args:
-            data_dir: Path to the folder containing images (e.g., 'data/train_data')
-            labels_csv: Path to the labels CSV file (e.g., 'data/train_labels.csv')
-            classification_json: Path to the JSON with shrek/blob/clean classification
-            transform: Albumentations transform to apply
-            exclude_shreks: Whether to exclude shrek images from the dataset
-            exclude_caccolas: Whether to exclude caccola/blob images from the dataset
-            caccola_overlay: CaccolaOverlay instance for augmentation (applied before transform)
-            blob_filenames: Set of filenames to skip caccola augmentation
-            skip_crop_borders: If True, skips border cropping (for preprocessed data)
-        """
         self.data_dir = data_dir
         self.transform = transform
         self.caccola_overlay = caccola_overlay
         self.blob_filenames = blob_filenames or set()
         self.skip_crop_borders = skip_crop_borders
 
-        # Load labels with error handling for missing or corrupt CSV files
         try:
             labels_df = pd.read_csv(labels_csv)
         except FileNotFoundError:
@@ -562,164 +386,80 @@ class FilteredImageDataset(Dataset):
         except pd.errors.ParserError as e:
             raise ValueError(f"Failed to parse labels CSV {labels_csv}: {e}")
 
-        # Create label encoding
         unique_labels = sorted(labels_df["label"].unique())
         self.label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
         self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
         self.num_classes = len(unique_labels)
 
-        # Filter out shreks and/or caccolas if requested
         exclude_set = set()
         if classification_json and os.path.exists(classification_json):
             with open(classification_json, "r") as f:
                 classification = json.load(f)
-            
             if exclude_shreks:
-                shreks = set(classification.get("shreks", []))
-                exclude_set.update(shreks)
-                print(f"Excluding {len(shreks)} shrek images from dataset")
-            
+                exclude_set.update(set(classification.get("shreks", [])))
+                print(f"Excluding {len(classification.get('shreks', []))} shrek images")
             if exclude_caccolas:
-                caccolas = set(classification.get("blobs", []))
-                exclude_set.update(caccolas)
-                print(f"Excluding {len(caccolas)} caccola/blob images from dataset")
+                exclude_set.update(set(classification.get("blobs", [])))
+                print(f"Excluding {len(classification.get('blobs', []))} blob images")
 
-        # Build filtered samples list
         self.samples = []
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
             if filename not in exclude_set:
                 img_path = os.path.join(data_dir, filename)
                 if os.path.exists(img_path):
-                    label_idx = self.label_to_idx[row["label"]]
-                    self.samples.append((img_path, label_idx))
+                    self.samples.append((img_path, self.label_to_idx[row["label"]]))
 
-        print(
-            f"Dataset created with {len(self.samples)} samples ({self.num_classes} classes)"
-        )
-        print(f"Classes: {self.label_to_idx}")
+        print(f"Dataset created with {len(self.samples)} samples ({self.num_classes} classes)")
 
     def __len__(self):
-        """Returns the total number of samples in the dataset."""
         return len(self.samples)
 
     def __getitem__(self, idx):
-        """
-        Loads a single image and applies preprocessing pipeline.
-        
-        Pipeline:
-        1. Load image from disk (BGR format)
-        2. Crop tissue region (remove padding/background) if not using preprocessed data
-        3. Convert to RGB
-        4. Apply caccola overlay if enabled (not for blob images)
-        5. Apply albumentations transforms
-        6. (Optional) Debug check for residual uniform borders
-        
-        Args:
-            idx: Index of sample to load
-        
-        Returns:
-            Tuple of (image_tensor, label_index)
-        """
         img_path, label = self.samples[idx]
         filename = os.path.basename(img_path)
-
-        # Load image with OpenCV (BGR)
         image = cv2.imread(img_path)
-
-        # Gracefully handle missing/corrupt files to avoid crashing mid-epoch
         if image is None:
             raise ValueError(f"Failed to read image: {img_path}")
 
-        # Robustly crop tissue region (skip if data is preprocessed)
         if not self.skip_crop_borders:
             image = self._crop_tissue_region(image, min_aspect_ratio=0.3)
 
-        # Convert to RGB
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-        # Apply caccola overlay (skip for blob images)
         if self.caccola_overlay is not None and filename not in self.blob_filenames:
             image = self.caccola_overlay.apply(image)
 
-        # Apply transforms
         if self.transform:
             transformed = self.transform(image=image)
             image = transformed["image"]
         
-        # Debug: check for residual uniform borders (only if DEBUG_BORDERS=1)
         if isinstance(image, torch.Tensor):
             debug_edge_uniformity(image, sample_idx=idx)
 
         return image, label
 
     def _crop_tissue_region(self, img, min_aspect_ratio=0.3):
-        """
-        Robustly removes scanner padding and background by detecting tissue region.
-        
-        This function identifies the foreground (tissue) vs background (padding) by:
-        1. Converting BGR to HSV and analyzing color saturation/value
-        2. Using Otsu's threshold on the saturation channel to detect background
-        3. Applying morphological operations to clean up the mask
-        4. Finding the largest connected component (tissue region)
-        5. Computing a tight bounding box around the tissue
-        6. Cropping to this bounding box if large enough
-        
-        The approach is robust to:
-        - Black borders (pure black = low saturation, low value)
-        - White/grey padding (low saturation, high value)
-        - Near-uniform colored frames (any color with low saturation)
-        - Slightly worn edges (morphological operations remove small noise)
-        
-        Args:
-            img: BGR image (numpy array, HxWx3, uint8)
-            min_aspect_ratio: Minimum acceptable crop size relative to original.
-                             If crop < min_aspect_ratio * min(H,W), return original.
-        
-        Returns:
-            Cropped BGR image, or original if no valid tissue region found
-        """
-        if img is None:
-            return img
-        
+        if img is None: return img
         h, w = img.shape[:2]
-        
-        # Convert BGR to HSV for better background/foreground separation
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        saturation = hsv[:, :, 1]  # Saturation channel
-        value = hsv[:, :, 2]        # Value channel
+        saturation = hsv[:, :, 1]
+        value = hsv[:, :, 2]
         
-        # Background typically has very low saturation (nearly grey/white/black).
-        # Tissue has higher saturation due to H&E stains.
-        # Use Otsu's threshold on saturation to find foreground (tissue) mask.
         try:
-            sat_thresh, sat_mask = cv2.threshold(
-                saturation, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-            )
+            _, sat_mask = cv2.threshold(saturation, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         except Exception:
-            # Fallback if Otsu fails (e.g., all uniform image)
-            sat_mask = cv2.threshold(saturation, 30, 255, cv2.THRESH_BINARY)[1]
+            _, sat_mask = cv2.threshold(saturation, 30, 255, cv2.THRESH_BINARY)
         
-        # Also apply a threshold on value: remove nearly black pixels (value < 20)
-        # to filter out pure black padding
-        value_mask = cv2.threshold(value, 20, 255, cv2.THRESH_BINARY)[1]
-        
-        # Combine: foreground = high saturation AND not too dark
+        _, value_mask = cv2.threshold(value, 20, 255, cv2.THRESH_BINARY)
         foreground_mask = cv2.bitwise_and(sat_mask, value_mask)
-        
-        # Morphological operations to clean up small noise and fill small holes
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, kernel)  # Remove noise
-        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, kernel)  # Fill holes
+        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, kernel)
+        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, kernel)
         
-        # Find connected components and extract the largest one (tissue)
         num_labels, labels_map = cv2.connectedComponents(foreground_mask, connectivity=8)
+        if num_labels <= 1: return img
         
-        if num_labels <= 1:
-            # No tissue region found; return original image
-            return img
-        
-        # Find the largest connected component (excluding background label=0)
         largest_label = 1
         largest_area = cv2.countNonZero((labels_map == 1).astype(np.uint8))
         for label_id in range(2, num_labels):
@@ -728,409 +468,38 @@ class FilteredImageDataset(Dataset):
                 largest_area = area
                 largest_label = label_id
         
-        # Extract the tissue region mask
         tissue_mask = (labels_map == largest_label).astype(np.uint8) * 255
-        
-        # Find bounding box of the tissue region
         contours, _ = cv2.findContours(tissue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours: return img
         
-        if not contours:
-            return img
-        
-        # Use the largest contour's bounding box
         c = max(contours, key=cv2.contourArea)
         x, y, bw, bh = cv2.boundingRect(c)
-        
-        # Sanity check: only crop if the bounding box is reasonably large
-        # (avoid cropping away most of the image due to noise)
         min_size = int(min_aspect_ratio * min(h, w))
         if bw >= min_size and bh >= min_size:
             return img[y : y + bh, x : x + bw]
-        
-        # If crop is too small, return original image
         return img
 
     @property
     def targets(self):
-        """
-        Returns list of all labels in the dataset for stratified splitting.
-        
-        Used by StratifiedShuffleSplit to ensure class distribution is preserved
-        when splitting into train/validation sets.
-        
-        Returns:
-            List of label indices for each sample
-        """
         return [label for _, label in self.samples]
 
 
 # =============================================================================
-# Custom Caccola Overlay Transform
+# Dataset Stats
 # =============================================================================
-
-
-class CaccolaOverlay:
-    """
-    Data augmentation class that overlays Shrek cutout ("caccola") on images.
-    
-    This simulates the Shrek artifacts that appear in some histopathology images
-    by randomly placing, rotating, and scaling the caccola.png image with alpha blending.
-    
-    This augmentation helps the model become robust to these artifacts by training
-    on images that contain them deliberately.
-    
-    Key features:
-    - Loads RGBA PNG image (caccola.png must have transparency)
-    - Randomly scales (0.1x to 0.3x of image size by default)
-    - Randomly rotates (0-360 degrees)
-    - Randomly positions (ensuring partial visibility)
-    - Uses alpha blending for natural appearance
-    - Probability control to enable/disable per-sample
-    
-    Usage:
-        overlay = CaccolaOverlay(caccola_path='caccola.png', p=0.5)
-        augmented_image = overlay.apply(image_numpy)
-    """
-
-    def __init__(
-        self,
-        caccola_path: str = "caccola.png",
-        scale_range: tuple = (0.1, 0.3),
-        p: float = 0.5,
-    ):
-        """
-        Args:
-            caccola_path: Path to the caccola.png file (RGBA image)
-            scale_range: (min, max) scale factor relative to image size
-            p: Probability of applying the transform
-        """
-        self.caccola_path = caccola_path
-        self.scale_range = scale_range
-        self.p = p
-
-        # Load caccola image with alpha channel
-        self.caccola = None
-        if os.path.exists(caccola_path):
-            self.caccola = cv2.imread(caccola_path, cv2.IMREAD_UNCHANGED)
-            if self.caccola is not None and self.caccola.shape[2] == 4:
-                # Convert BGR to RGB, keep alpha
-                self.caccola = cv2.cvtColor(self.caccola, cv2.COLOR_BGRA2RGBA)
-            print(f"Loaded caccola overlay from {caccola_path}")
-        else:
-            print(f"Warning: caccola.png not found at {caccola_path}")
-
-    def apply(self, img: np.ndarray) -> np.ndarray:
-        """
-        Apply the caccola overlay augmentation to a single image.
-        
-        Process:
-        1. Randomly decide whether to apply based on probability p
-        2. Resize caccola to random scale factor
-        3. Rotate by random angle (0-360 degrees)
-        4. Randomly position on image (partially off-canvas allowed)
-        5. Alpha blend the rotated, positioned caccola with the original image
-        
-        Args:
-            img: Input image as numpy array (RGB format, H x W x 3)
-        
-        Returns:
-            Augmented image with overlaid caccola (same shape/dtype as input)
-        """
-        if self.caccola is None:
-            return img
-
-        if random.random() > self.p:
-            return img
-
-        img_h, img_w = img.shape[:2]
-        caccola_h, caccola_w = self.caccola.shape[:2]
-
-        # Random scale
-        scale = random.uniform(*self.scale_range)
-        target_size = int(min(img_h, img_w) * scale)
-
-        # Maintain aspect ratio
-        aspect = caccola_w / caccola_h
-        if aspect > 1:
-            new_w = target_size
-            new_h = int(target_size / aspect)
-        else:
-            new_h = target_size
-            new_w = int(target_size * aspect)
-
-        # Ensure minimum size
-        new_w = max(10, new_w)
-        new_h = max(10, new_h)
-
-        # Resize caccola
-        caccola_resized = cv2.resize(
-            self.caccola, (new_w, new_h), interpolation=cv2.INTER_AREA
-        )
-
-        # Random rotation
-        angle = random.uniform(0, 360)
-        center = (new_w // 2, new_h // 2)
-        rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-
-        # Calculate new bounding box size after rotation
-        cos = abs(rotation_matrix[0, 0])
-        sin = abs(rotation_matrix[0, 1])
-        new_w_rot = int(new_h * sin + new_w * cos)
-        new_h_rot = int(new_h * cos + new_w * sin)
-
-        # Adjust rotation matrix for new size
-        rotation_matrix[0, 2] += (new_w_rot - new_w) / 2
-        rotation_matrix[1, 2] += (new_h_rot - new_h) / 2
-
-        # Rotate with transparent background
-        caccola_rotated = cv2.warpAffine(
-            caccola_resized,
-            rotation_matrix,
-            (new_w_rot, new_h_rot),
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0, 0),
-        )
-
-        rot_h, rot_w = caccola_rotated.shape[:2]
-
-        # Random position (ensure it's at least partially visible)
-        max_x = img_w - rot_w // 2
-        max_y = img_h - rot_h // 2
-        min_x = -rot_w // 2
-        min_y = -rot_h // 2
-
-        x = random.randint(min_x, max(min_x, max_x))
-        y = random.randint(min_y, max(min_y, max_y))
-
-        # Overlay with alpha blending
-        img_result = img.copy()
-
-        # Calculate overlap region
-        x1_img = max(0, x)
-        y1_img = max(0, y)
-        x2_img = min(img_w, x + rot_w)
-        y2_img = min(img_h, y + rot_h)
-
-        x1_cac = max(0, -x)
-        y1_cac = max(0, -y)
-        x2_cac = x1_cac + (x2_img - x1_img)
-        y2_cac = y1_cac + (y2_img - y1_img)
-
-        if x2_img > x1_img and y2_img > y1_img:
-            # Validate indices are within bounds
-            try:
-                # Extract regions with additional bounds validation
-                roi = img_result[y1_img:y2_img, x1_img:x2_img]
-                caccola_region = caccola_rotated[y1_cac:y2_cac, x1_cac:x2_cac]
-                
-                # Check that shapes match for blending
-                if roi.shape[:2] != caccola_region.shape[:2]:
-                    return img_result  # Silently skip if shapes don't match
-
-                # Alpha blending
-                if caccola_region.shape[2] == 4:
-                    alpha = caccola_region[:, :, 3:4] / 255.0
-                    rgb = caccola_region[:, :, :3]
-
-                    blended = (1 - alpha) * roi + alpha * rgb
-                    img_result[y1_img:y2_img, x1_img:x2_img] = blended.astype(np.uint8)
-            except (IndexError, ValueError) as e:
-                # If any indexing error occurs, silently skip the augmentation
-                pass
-
-        return img_result
-
-
-# =============================================================================
-# Transform Definitions
-# =============================================================================
-
-
-def get_train_transforms(
-    img_size: int = 512,
-    mean: list = None,
-    std: list = None,
-    stain_normalization: str = None,
-    local: bool = False,
-):
-    """
-    Create Albumentations transform pipeline for training data.
-    
-    OPTIMIZED: Reduced augmentations from 17+ to 6 essential transforms.
-    Removed expensive operations: ElasticTransform, CLAHE, ISO noise, etc.
-    
-    NOTE: Tissue region cropping (removal of scanner padding/background) is applied
-    BEFORE these transforms, in FilteredImageDataset.__getitem__ via _crop_tissue_region.
-    This ensures the network only sees tissue content, not artificial frames.
-    
-    Transform pipeline:
-    1. RandomResizedCrop: Crops 80-100% and resizes to img_size x img_size
-       (provides spatial jitter on already-cropped tissue images)
-    2. [Optional] Stain normalization (only if local=True)
-    3. Essential augmentations (flips, rotation, color, noise)
-    4. Normalize: Standardize using ImageNet or custom mean/std
-    5. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
-    
-    Args:
-        img_size: Target image size in pixels (creates square img_size x img_size)
-        mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
-        std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
-        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
-        local: If True, applies stain normalization on-the-fly. If False, expects preprocessed data.
-    
-    Returns:
-        A.Compose object with the transform pipeline
-    """
-    if mean is None:
-        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
-    if std is None:
-        std = [0.229, 0.224, 0.225]  # ImageNet defaults
-
-    transforms_list = [
-        # RandomResizedCrop: Crops a random portion and resizes to target size.
-        # This avoids padding and provides natural spatial augmentation.
-        # scale=(0.8, 1.0): Crops 80-100% of image, ensuring visible content
-        # ratio=(0.95, 1.05): Maintains near-square aspect ratio
-        A.RandomResizedCrop(size=(img_size, img_size), scale=(0.8, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
-    ]
-    
-    # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
-    # NOTE: Macenko/Reinhard work on the full image content (no padding issues)
-    #       RandomResizedCrop avoids padding entirely by cropping/resizing
-    if local and stain_normalization in ['macenko', 'reinhard']:
-        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
-
-    transforms_list.extend([
-        # ========== AUGMENTATION SET (balanced for histo) ==========
-        # Geometric invariance
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.5),
-        A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=20, p=0.4),
-
-        # Color/intensity
-        A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.4),
-        A.HueSaturationValue(hue_shift_limit=8, sat_shift_limit=12, val_shift_limit=8, p=0.3),
-
-        # Texture/blur + occlusion
-        A.GaussianBlur(blur_limit=(3, 5), p=0.2),
-        A.CoarseDropout(
-            max_holes=1,
-            max_height=int(0.15 * img_size),
-            max_width=int(0.15 * img_size),
-            min_holes=1,
-            min_height=int(0.05 * img_size),
-            min_width=int(0.05 * img_size),
-            p=0.3,
-        ),
-        A.GaussNoise(p=0.2),
-
-        # ========================================
-        # Normalize and convert to tensor
-        A.Normalize(mean=mean, std=std),
-        ToTensorV2(),
-    ])
-    
-    return A.Compose(transforms_list)
-
-
-def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
-                      stain_normalization: str = None, local: bool = False):
-    """
-    Create Albumentations transform pipeline for validation/test data.
-    
-    Uses Resize to enforce consistent output dimensions:
-    - Resizes all images to img_size x img_size (no padding)
-    - This ensures all batches have matching tensor dimensions
-    - No augmentations for fair evaluation
-    
-    NOTE: Tissue region cropping (removal of scanner padding/background) is applied
-    BEFORE these transforms, in FilteredImageDataset.__getitem__ via _crop_tissue_region.
-    This ensures the network only sees tissue content, not artificial frames.
-    
-    Transform pipeline:
-    1. Resize: Scale to img_size x img_size (enforces consistency, no padding)
-    2. [Optional] Stain normalization (only if local=True)
-    3. Normalize: Standardize using ImageNet or custom mean/std
-    4. ToTensorV2: Convert to PyTorch tensor (CHW format, 0-1 range)
-    
-    Args:
-        img_size: Target image size in pixels (creates square img_size x img_size)
-        mean: RGB channel means for normalization (default: ImageNet [0.485, 0.456, 0.406])
-        std: RGB channel stds for normalization (default: ImageNet [0.229, 0.224, 0.225])
-        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
-        local: If True, applies stain normalization on-the-fly. If False, expects preprocessed data.
-    
-    Returns:
-        A.Compose object with the transform pipeline
-    """
-    if mean is None:
-        mean = [0.485, 0.456, 0.406]  # ImageNet defaults
-    if std is None:
-        std = [0.229, 0.224, 0.225]  # ImageNet defaults
-
-    transforms_list = [
-        # Resize to fixed dimensions (ensures consistent batch sizes)
-        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
-    ]
-    
-    # Add stain normalization ONLY if local=True
-    if local and stain_normalization in ['macenko', 'reinhard']:
-        transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
-    
-    transforms_list.extend([
-        # ========================================
-        # Normalize and convert to tensor
-        A.Normalize(mean=mean, std=std),
-        ToTensorV2(),
-    ])
-    
-    return A.Compose(transforms_list)
-
-
-# =============================================================================
-# Normalization function
-# =============================================================================
-
 
 def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_shreks):
     """
-    Helper function that computes dataset normalization statistics (mean and std).
-    
-    This calculates per-channel mean and standard deviation on the full training dataset
-    after applying geometric transformations (resize + pad), but before any color augmentations.
-    
-    Process:
-    1. Create temporary dataset with geometry-only transforms
-    2. Load all images through the preprocessing pipeline
-    3. Accumulate sum and sum-of-squares across all pixels
-    4. Compute mean and std using population statistics
-    
-    Results are cached to stats_<img_size>.json to avoid recalculation.
-    
-    Args:
-        data_dir: Root data directory
-        classification_json: Path to JSON with shrek/blob classifications
-        img_size: Target image size for preprocessing
-        exclude_shreks: Whether to exclude shrek images
-    
-    Returns:
-        Tuple of (mean_list, std_list) where each is a 3-element list for RGB channels
+    Helper function that computes dataset normalization statistics.
     """
-    print(
-        f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})..."
-    )
+    print(f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})...")
 
-    # Define geometry-only transform (Resize + Pad) without normalization
-    # We scale to 0-1 (div by 255) to compute float statistics
-    stat_transform = A.Compose(
-        [
-            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
-            A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
-            ToTensorV2(),
-        ]
-    )
+    stat_transform = A.Compose([
+        A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+        A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), max_pixel_value=255.0),
+        ToTensorV2(),
+    ])
 
-    # Temporary dataset for statistics (disable augmentations like caccola)
     temp_dataset = FilteredImageDataset(
         data_dir=os.path.join(data_dir, "train_data"),
         labels_csv=os.path.join(data_dir, "train_labels.csv"),
@@ -1138,9 +507,9 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
         transform=stat_transform,
         exclude_shreks=exclude_shreks,
         caccola_overlay=None,
+        skip_crop_borders=False 
     )
 
-    # Use max available workers and large batch size for speed
     loader = DataLoader(
         temp_dataset,
         batch_size=64,
@@ -1153,14 +522,11 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
     pixel_sq_sum = torch.zeros(3)
     total_pixels = 0
 
-    # Iterate over dataset
     for images, _ in tqdm(loader, desc="[DataModule] Scanning pixels"):
-        # Sum over Batch, Height, Width -> Result is [3] (Channels)
         pixel_sum += images.sum(dim=[0, 2, 3])
         pixel_sq_sum += (images**2).sum(dim=[0, 2, 3])
         total_pixels += images.size(0) * images.size(2) * images.size(3)
 
-    # Calculate final stats
     final_mean = pixel_sum / total_pixels
     final_var = (pixel_sq_sum / total_pixels) - (final_mean**2)
     final_std = torch.sqrt(final_var)
@@ -1171,7 +537,6 @@ def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_sh
 # =============================================================================
 # Main Pipeline Function
 # =============================================================================
-
 
 def prepare_dataloaders(
     data_dir: str = "data",
@@ -1189,134 +554,56 @@ def prepare_dataloaders(
     local: bool = False,
     use_weighted_sampler: bool = False,
     persist_preprocessed: bool = False,
+    use_preprocessing: bool = True,
+    use_augmentation: bool = True,
 ):
     """
-    Complete data pipeline orchestrator that prepares train and validation dataloaders.
-    
-    This is the main entry point for data loading. It handles:
-    1. Normalization statistics (loads from cache or computes)
-    2. Filtering out problematic "shrek" images
-    3. Loading image-label pairs from CSV
-    4. Stratified train/validation split (preserves class distribution)
-    5. Creating caccola overlay augmentation (trains model robustness)
-    6. Applying appropriate transforms to each split
-    7. Building optimized DataLoaders
-    
-    Pipeline flow:
-    ┌─ Load stats from cache or compute
-    ├─ Create full dataset (filtered)
-    ├─ Stratified split based on class distribution
-    ├─ Create train dataset with: caccola overlay + transforms
-    ├─ Create val dataset with: transforms only
-    └─ Return dataloaders + metadata
-    
-    Args:
-        data_dir: Root data directory (default: "data")
-        classification_json: Path to JSON with shrek/blob/clean classifications
-        img_size: Target image size (default: 512)
-        batch_size: DataLoader batch size (default: 16)
-        val_split: Validation fraction (default: 0.2 = 20%)
-        exclude_shreks: Whether to exclude shrek images (default: True)
-        mean: RGB means for normalization (None = compute from data)
-        std: RGB stds for normalization (None = compute from data)
-        seed: Random seed for reproducibility (default: 42)
-        caccola_path: Path to caccola.png overlay image (default: "caccola.png")
-        caccola_prob: Probability of applying caccola per sample (default: 0.5)
-        stain_normalization: Stain normalization method: 'macenko', 'reinhard', or None
-        local: If False, expects preprocessed data (faster). If True, does preprocessing on-the-fly (slower but saves disk space)
-        use_weighted_sampler: If True, use WeightedRandomSampler on the training subset for class balance
-    
-    Returns:
-        Tuple of (train_loader, val_loader, dataset_info) where:
-        - train_loader: DataLoader for training
-        - val_loader: DataLoader for validation
-        - dataset_info: Dict with keys:
-            - num_classes: Number of classification classes
-            - label_to_idx: Dict mapping class names to indices
-            - idx_to_label: Dict mapping indices to class names
-            - train_size: Number of training samples
-            - val_size: Number of validation samples
-            - img_size: Image size used
-    
-    Example:
-        train_loader, val_loader, info = prepare_dataloaders(
-            data_dir='data',
-            img_size=384,
-            batch_size=32,
-            exclude_shreks=True
-        )
-        print(f"Train: {info['train_size']}, Val: {info['val_size']}")
-        for images, labels in train_loader:
-            # images shape: [32, 3, 384, 384]
-            # labels shape: [32]
-            pass
+    Complete data pipeline orchestrator.
     """
+    from my_lib.preprocessing import run_full_preprocessing
 
     stain_applied_offline = False
 
-    # --- AUTO-PREPROCESSING (offline) ---
-    # 1) Original path: local=False + stain_normalization -> preprocess once to disk
-    # 2) New path: local=True + persist_preprocessed=True + stain_normalization -> also preprocess once to disk
-    should_persist = (
-        stain_normalization is not None
-        and (
-            (not local)
-            or (local and persist_preprocessed)
-        )
-    )
-
-    if should_persist:
-        preprocessed_dir = f"{data_dir}_preprocessed"
-        preprocessed_train_path = os.path.join(preprocessed_dir, "train_data")
-        preprocessed_labels_path = os.path.join(preprocessed_dir, "train_labels.csv")
-
-        preprocessing_exists = (
-            os.path.exists(preprocessed_train_path)
-            and os.path.exists(preprocessed_labels_path)
-            and len(os.listdir(preprocessed_train_path)) > 0
-        )
-
-        if not preprocessing_exists:
-            print("\n" + "=" * 60)
-            print("AUTO-PREPROCESSING ENABLED (persisted to disk)")
-            print("=" * 60)
-            print(f"Preprocessing data with {stain_normalization} normalization...")
-            print("This will happen ONCE and save to disk for future speedup.\n")
-
-            from my_lib.preprocessing import run_full_preprocessing
-
-            run_full_preprocessing(
-                data_dir=data_dir,
-                output_base_dir=preprocessed_dir,
-                stain_normalization=stain_normalization,
-                crop_borders=True,
-                classification_json=classification_json,
-            )
-            print("✓ Preprocessing complete! Future runs will be much faster.\n")
+    # --- 1. PREPROCESSING SWITCH LOGIC ---
+    if not use_preprocessing:
+        original_data_dir = data_dir
+        if not data_dir.endswith("_preprocessed"):
+            preprocessed_dir = f"{data_dir}_preprocessed"
         else:
-            print(f"[DataModule] ✓ Using existing preprocessed data from: {preprocessed_dir}")
-            print(f"[DataModule]   (Found {len(os.listdir(preprocessed_train_path))} images)")
+            preprocessed_dir = data_dir
 
-        # Update paths to use preprocessed data; disable on-the-fly stain normalization
-        data_dir = preprocessed_dir
-        stain_normalization = None
-        # Once data is on disk, treat as local=False for transforms/cropping logic
-        local = False
-        stain_applied_offline = True
-    # --- AUTO-PREPROCESSING END ---
+        if os.path.exists(preprocessed_dir):
+            print(f"\n[DataModule] use_preprocessing=False: Switching data source to '{preprocessed_dir}'")
+            data_dir = preprocessed_dir
+            local = False 
+            stain_normalization = None 
+            stain_applied_offline = True
+            
+            src_json = os.path.join(original_data_dir, os.path.basename(classification_json))
+            dst_json = os.path.join(preprocessed_dir, os.path.basename(classification_json))
+            if os.path.exists(src_json) and not os.path.exists(dst_json):
+                shutil.copy(src_json, dst_json)
+                classification_json = dst_json
+            elif os.path.exists(dst_json):
+                classification_json = dst_json
+        else:
+            print(f"\n[DataModule] WARNING: use_preprocessing=False but '{preprocessed_dir}' not found.")
+            print(f"Falling back to raw '{data_dir}' with NO preprocessing (raw images).")
+            local = False
+            stain_normalization = None
+            
+    else:
+        local = True
+        print(f"\n[DataModule] use_preprocessing=True: Using raw data from '{data_dir}' with on-the-fly processing.")
 
-    # --- NORMALIZATION LOGIC START ---
+    # --- 2. STATS CALCULATION ---
     if mean is None or std is None:
         stats_file = os.path.join(data_dir, f"stats_{img_size}.json")
-
-        # 1. Try loading from cache
         if os.path.exists(stats_file):
             print(f"[DataModule] Loading cached stats from: {stats_file}")
             with open(stats_file, "r") as f:
                 stats = json.load(f)
                 mean, std = stats["mean"], stats["std"]
-
-        # 2. Calculate if no cache exists
         else:
             mean, std = _calculate_dataset_stats(
                 data_dir=data_dir,
@@ -1324,68 +611,54 @@ def prepare_dataloaders(
                 img_size=img_size,
                 exclude_shreks=exclude_shreks,
             )
-            # Save to cache
             with open(stats_file, "w") as f:
                 json.dump({"mean": mean, "std": std}, f)
 
-    print(
-        f"[DataModule] Using Mean: {[round(x, 3) for x in mean]}, Std: {[round(x, 3) for x in std]}"
-    )
-    # --- NORMALIZATION LOGIC END ---
-
-    # torch.manual_seed(seed)
-    # np.random.seed(seed)
+    print(f"[DataModule] Using Mean: {[round(x, 3) for x in mean]}, Std: {[round(x, 3) for x in std]}")
 
     train_data_path = os.path.join(data_dir, "train_data")
     labels_csv_path = os.path.join(data_dir, "train_labels.csv")
 
-    # Load blob filenames to skip caccola augmentation
     blob_filenames = set()
     if classification_json and os.path.exists(classification_json):
         with open(classification_json, "r") as f:
             classification = json.load(f)
         blob_filenames = set(classification.get("blobs", []))
 
-    # Determine if we should exclude caccola images from dataset
-    # If caccola_prob is 0, we don't use them for training at all
-    exclude_caccolas = (caccola_prob == 0.0)
+    effective_caccola_prob = caccola_prob if use_augmentation else 0.0
+    exclude_caccolas = (effective_caccola_prob == 0.0)
 
-    # Create caccola overlay for training augmentation
     caccola_overlay = None
-    if caccola_prob > 0:
+    if effective_caccola_prob > 0:
         caccola_overlay = CaccolaOverlay(
             caccola_path=caccola_path,
             scale_range=(0.1, 0.3),
-            p=caccola_prob,
+            p=effective_caccola_prob,
         )
         if blob_filenames:
             print(f"Skipping caccola overlay for {len(blob_filenames)} blob images")
 
-    # Create full dataset (without transforms initially for splitting)
     full_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
         classification_json=classification_json,
-        transform=None,  # No transform yet
+        transform=None,
         exclude_shreks=exclude_shreks,
         exclude_caccolas=exclude_caccolas,
     )
 
-    # Stratified split
     targets = full_dataset.targets
     indices = list(range(len(full_dataset)))
     sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
     train_idx, val_idx = next(sss.split(indices, targets))
 
-    # Get transforms
-    # When local=False, stain_normalization will be skipped in transforms (expects preprocessed data)
-    # When local=True, stain_normalization runs on-the-fly (slower but no disk usage)
     train_transform = get_train_transforms(
         img_size=img_size, 
         mean=mean, 
         std=std,
         stain_normalization=stain_normalization,
-        local=local
+        local=local,
+        augment=use_augmentation
     )
     val_transform = get_val_transforms(
         img_size=img_size, 
@@ -1395,9 +668,8 @@ def prepare_dataloaders(
         local=local
     )
 
-    # Create separate datasets with appropriate transforms
-    # Training dataset gets caccola overlay (blobs are skipped)
-    # skip_crop_borders=True when local=False (preprocessed data)
+    should_skip_borders = (not local)
+
     train_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
@@ -1407,7 +679,7 @@ def prepare_dataloaders(
         exclude_caccolas=exclude_caccolas,
         caccola_overlay=caccola_overlay,
         blob_filenames=blob_filenames,
-        skip_crop_borders=(not local),
+        skip_crop_borders=should_skip_borders, 
     )
     train_subset = torch.utils.data.Subset(train_dataset, train_idx)
 
@@ -1418,11 +690,10 @@ def prepare_dataloaders(
         transform=val_transform,
         exclude_shreks=exclude_shreks,
         exclude_caccolas=exclude_caccolas,
-        skip_crop_borders=(not local),
+        skip_crop_borders=should_skip_borders,
     )
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
-    # Optional class-balanced sampling for training
     sampler = None
     if use_weighted_sampler:
         train_labels = [targets[i] for i in train_idx]
@@ -1436,7 +707,6 @@ def prepare_dataloaders(
         )
         print(f"[DataModule] Using WeightedRandomSampler with class weights: {class_weights.tolist()}")
 
-    # Create DataLoaders
     train_loader = make_loader(
         train_subset, batch_size=batch_size, shuffle=True, drop_last=True, sampler=sampler
     )
@@ -1444,7 +714,6 @@ def prepare_dataloaders(
         val_subset, batch_size=batch_size, shuffle=False, drop_last=False
     )
 
-    # Dataset info
     dataset_info = {
         "num_classes": full_dataset.num_classes,
         "label_to_idx": full_dataset.label_to_idx,
@@ -1452,16 +721,75 @@ def prepare_dataloaders(
         "train_size": len(train_idx),
         "val_size": len(val_idx),
         "img_size": img_size,
-        # Persist normalization stats so inference can mirror training distribution
         "mean": mean,
         "std": std,
         "stain_applied_offline": stain_applied_offline,
         "local": local,
         "persist_preprocessed": persist_preprocessed,
+        "use_augmentation": use_augmentation,
+        "use_preprocessing": use_preprocessing,
+        "data_dir_used": data_dir
     }
 
     print("\n=== DataLoaders Ready ===")
     print(f"Train: {len(train_idx)} samples, Val: {len(val_idx)} samples")
     print(f"Batch size: {batch_size}, Image size: {img_size}x{img_size}")
+    print(f"Settings: Preprocessing={use_preprocessing} (Source: {data_dir}), Augmentation={use_augmentation}")
 
     return train_loader, val_loader, dataset_info
+
+# =============================================================================
+# Test Dataset
+# =============================================================================
+
+class TestDataset(torch.utils.data.Dataset):
+    """
+    PyTorch Dataset for loading test images without labels.
+    """
+    def __init__(self, test_dir: str, transform=None, crop_borders: bool = True):
+        import cv2
+        self.test_dir = test_dir
+        self.transform = transform
+        self.cv2 = cv2
+        self.crop_borders = crop_borders
+
+        self.image_files = sorted(
+            [
+                f
+                for f in os.listdir(test_dir)
+                if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                and not f.lower().startswith("mask")
+            ]
+        )
+        print(f"Test dataset: {len(self.image_files)} images (Crop borders: {self.crop_borders})")
+
+    def __len__(self):
+        return len(self.image_files)
+
+    def __getitem__(self, idx):
+        filename = self.image_files[idx]
+        img_path = os.path.join(self.test_dir, filename)
+        image = self.cv2.imread(img_path)
+
+        if self.crop_borders:
+            image = self._crop_black_borders(image, tol=10)
+
+        image = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
+
+        if self.transform:
+            transformed = self.transform(image=image)
+            image = transformed["image"]
+
+        return image, filename
+
+    def _crop_black_borders(self, img, tol=10):
+        if img is None: return img
+        gray = self.cv2.cvtColor(img, self.cv2.COLOR_BGR2GRAY)
+        _, mask = self.cv2.threshold(gray, tol, 255, self.cv2.THRESH_BINARY)
+        contours, _ = self.cv2.findContours(mask, self.cv2.RETR_EXTERNAL, self.cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            c = max(contours, key=self.cv2.contourArea)
+            x, y, w, h = self.cv2.boundingRect(c)
+            if w > 50 and h > 50:
+                return img[y : y + h, x : x + w]
+        return img
