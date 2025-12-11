@@ -455,10 +455,11 @@ def prepare_dataloaders(
     persist_preprocessed: bool = False,
     use_preprocessing: bool = True,
     use_augmentation: bool = True,
+    # === NUOVO PARAMETRO PER LO SPLIT WSI ===
+    train_patches_metadata_csv: str = None, 
 ):
     """
-    Complete data pipeline orchestrator.
-    Handles stats calculation, data loading, splitting, and loader creation.
+    Pipeline completa per i dati, aggiornata per supportare lo split WSI-level.
     """
     stain_applied_offline = False
 
@@ -501,6 +502,25 @@ def prepare_dataloaders(
         # If use_preprocessing is True, we use raw data and enable local ops
         local = True
         print(f"\n[DataModule] use_preprocessing=True: Using raw data from '{data_dir}' with on-the-fly processing.")
+        
+    # --- Setup per WSI-level split ---
+    labels_csv_path_original = os.path.join(data_dir, "train_labels.csv")
+    labels_csv_path_for_init = labels_csv_path_original
+    temp_labels_csv_path = None
+    use_wsi_split = (train_patches_metadata_csv and os.path.exists(train_patches_metadata_csv))
+    
+    if use_wsi_split:
+        print(f"[DataModule] Performing WSI-level split using {train_patches_metadata_csv}.")
+        labels_df_metadata = pd.read_csv(train_patches_metadata_csv)
+        
+        # Crea un file CSV temporaneo con la lista completa delle tile per FilteredImageDataset
+        # Poiché FilteredImageDataset si aspetta 'sample_index' e 'label'
+        temp_labels_csv_path = os.path.join(data_dir, "temp_full_train_labels_for_init.csv") 
+        labels_df_metadata[['patch_rel_path', 'label']].rename(columns={'patch_rel_path': 'sample_index'}).to_csv(temp_labels_csv_path, index=False)
+        labels_csv_path_for_init = temp_labels_csv_path
+    else:
+        print(f"[DataModule] Performing standard tile-level split using {labels_csv_path_for_init}.")
+
 
     # --- 2. STATS CALCULATION ---
     if mean is None or std is None:
@@ -524,7 +544,6 @@ def prepare_dataloaders(
     print(f"[DataModule] Using Mean: {[round(x, 3) for x in mean]}, Std: {[round(x, 3) for x in std]}")
 
     train_data_path = os.path.join(data_dir, "train_data")
-    labels_csv_path = os.path.join(data_dir, "train_labels.csv")
 
     blob_filenames = set()
     if classification_json and os.path.exists(classification_json):
@@ -548,17 +567,62 @@ def prepare_dataloaders(
     # Create full dataset instance for splitting
     full_dataset = FilteredImageDataset(
         data_dir=train_data_path,
-        labels_csv=labels_csv_path,
+        labels_csv=labels_csv_path_for_init,
         classification_json=classification_json,
         transform=None,
         exclude_shreks=exclude_shreks,
         exclude_caccolas=exclude_caccolas,
     )
+    
+    # Pulizia del file temporaneo subito dopo l'inizializzazione del full_dataset
+    if temp_labels_csv_path and os.path.exists(temp_labels_csv_path):
+        os.remove(temp_labels_csv_path)
 
-    targets = full_dataset.targets
-    indices = list(range(len(full_dataset)))
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
-    train_idx, val_idx = next(sss.split(indices, targets))
+
+    if use_wsi_split:
+        # --- LOGICA DI SPLIT WSI-LEVEL STRATIFICATO ---
+        slide_metadata = labels_df_metadata[["orig_filename", "label"]].drop_duplicates().reset_index(drop=True)
+        
+        # Mappa etichette slide (WSI) a indici per la stratificazione
+        unique_wsi_labels = sorted(slide_metadata["label"].unique())
+        wsi_label_to_idx = {label: idx for idx, label in enumerate(unique_wsi_labels)}
+        
+        slide_ids = slide_metadata["orig_filename"].tolist()
+        slide_targets = [wsi_label_to_idx[slide_metadata.loc[i, "label"]] for i in slide_metadata.index]
+        
+        # Esegui lo split stratificato sugli ID delle slide
+        sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
+        train_wsi_idx, val_wsi_idx = next(sss.split(slide_ids, slide_targets))
+        
+        train_wsi_ids = {slide_ids[i] for i in train_wsi_idx} # Usa set per lookup più veloce
+        val_wsi_ids = {slide_ids[i] for i in val_wsi_idx}
+
+        # Filtra gli indici delle tile nel full_dataset basati sugli ID delle slide
+        
+        # Mappa filename delle tile a ID WSI
+        tile_to_wsi = labels_df_metadata.set_index('patch_rel_path')['orig_filename'].to_dict()
+        
+        # Estrai i filename delle tile dal full_dataset
+        dataset_filenames = [os.path.basename(p[0]) for p in full_dataset.samples]
+        
+        # Ottieni gli indici finali delle tile per Train e Val
+        train_idx = [i for i, filename in enumerate(dataset_filenames) if tile_to_wsi.get(filename) in train_wsi_ids]
+        val_idx = [i for i, filename in enumerate(dataset_filenames) if tile_to_wsi.get(filename) in val_wsi_ids]
+        
+        if not train_idx or not val_idx:
+            raise RuntimeError("Split a livello WSI ha prodotto un set di train o validazione vuoto. Controlla i dati o il rapporto di split.")
+
+        print(f"WSI-level split: {len(train_wsi_ids)} slide (Train) vs {len(val_wsi_ids)} slide (Val).")
+        print(f"Conteggio delle tile: {len(train_idx)} (Train) vs {len(val_idx)} (Val).")
+        
+    else:
+        # --- Logica originale di split a livello di Tile ---
+        targets = full_dataset.targets
+        indices = list(range(len(full_dataset)))
+        sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
+        train_idx, val_idx = next(sss.split(indices, targets))
+        print("Split standard a livello di tile applicato.")
+
 
     # Get transforms
     train_transform = get_train_transforms(
@@ -580,11 +644,15 @@ def prepare_dataloaders(
     # Note: If local=True (use_preprocessing=True), skip_crop_borders=False (we crop).
     #       If local=False (use_preprocessing=False), skip_crop_borders=True (we skip crop, assuming data is clean).
     should_skip_borders = (not local)
+    
+    # I dataset di train e val vengono ricreati utilizzando il percorso originale del CSV
+    # e le nuove trasformazioni, in quanto gli indici di split (train_idx, val_idx)
+    # sono stati calcolati in base all'ordine dei campioni del full_dataset iniziale.
 
     # Create train dataset subset
     train_dataset = FilteredImageDataset(
         data_dir=train_data_path,
-        labels_csv=labels_csv_path,
+        labels_csv=labels_csv_path_original,
         classification_json=classification_json,
         transform=train_transform,
         exclude_shreks=exclude_shreks,
@@ -598,7 +666,7 @@ def prepare_dataloaders(
     # Create val dataset subset
     val_dataset = FilteredImageDataset(
         data_dir=train_data_path,
-        labels_csv=labels_csv_path,
+        labels_csv=labels_csv_path_original,
         classification_json=classification_json,
         transform=val_transform,
         exclude_shreks=exclude_shreks,
@@ -610,7 +678,8 @@ def prepare_dataloaders(
     # Weighted sampler
     sampler = None
     if use_weighted_sampler:
-        train_labels = [targets[i] for i in train_idx]
+        # Usa i targets del full_dataset originale, filtrati dagli indici di train
+        train_labels = [full_dataset.targets[i] for i in train_idx]
         class_counts = np.bincount(train_labels, minlength=full_dataset.num_classes)
         class_weights = 1.0 / np.maximum(class_counts, 1)
         sample_weights = [class_weights[label] for label in train_labels]
