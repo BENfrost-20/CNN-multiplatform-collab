@@ -14,15 +14,19 @@ from sklearn.model_selection import StratifiedShuffleSplit
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from tqdm import tqdm
 
+# Import core preprocessing logic from preprocessing.py to avoid circular imports
+from my_lib.preprocessing import MacenkoNormalizer, ReinhardNormalizer, crop_tissue_region, run_full_preprocessing
+
 
 # =============================================================================
-# Utility Functions for Border Detection
+# Utility Functions
 # =============================================================================
 
 def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_threshold=1e-3):
     """
     Detect residual uniform borders in a tensor image [C,H,W].
-    Checks the four outer bands (top, bottom, left, right).
+    Checks the four outer bands (top, bottom, left, right) for low standard deviation.
+    Useful for debugging if cropping is working correctly.
     """
     if os.getenv("DEBUG_BORDERS", "0") != "1":
         return
@@ -44,113 +48,10 @@ def debug_edge_uniformity(image_tensor, sample_idx=None, edge_width=10, std_thre
             print(f"[DataModule] Warning: uniform {edge_name} edge detected in sample{idx_str} (std={edge_std:.6f})")
 
 
-# =============================================================================
-# Color Normalization (Macenko & Reinhard)
-# =============================================================================
-
-class MacenkoNormalizer:
-    """
-    Macenko stain normalization for H&E histopathology images.
-    """
-    def __init__(self, target_concentrations=None, target_stains=None):
-        if target_stains is None:
-            self.target_stains = np.array([
-                [0.5626, 0.2159, 0.7201],  # Hematoxylin
-                [0.7201, 0.8012, 0.0895]   # Eosin
-            ])
-        else:
-            self.target_stains = target_stains
-            
-        if target_concentrations is None:
-            self.target_concentrations = np.array([[1.0, 1.0]])
-        else:
-            self.target_concentrations = target_concentrations
-    
-    def normalize(self, img, luminosity_threshold=0.8):
-        img = img.astype(np.float32) / 255.0
-        h, w, c = img.shape
-        img_flat = img.reshape(-1, 3)
-        
-        luminosity = np.sqrt(np.sum(img_flat ** 2, axis=1))
-        tissue_mask = luminosity < luminosity_threshold
-        img_tissue = img_flat[tissue_mask]
-        
-        if len(img_tissue) < 100:
-            return (img * 255).astype(np.uint8)
-        
-        OD = -np.log(img_tissue + 1e-6)
-        OD_threshold = 0.15
-        OD_mask = np.all(OD > OD_threshold, axis=1)
-        OD_tissue = OD[OD_mask]
-        
-        if len(OD_tissue) < 100:
-            return (img * 255).astype(np.uint8)
-        
-        try:
-            U, s, Vt = np.linalg.svd(OD_tissue.T, full_matrices=False)
-            stain_directions = U[:, :2]
-            proj = np.dot(OD_tissue, stain_directions)
-            angles = np.arctan2(proj[:, 1], proj[:, 0])
-            angle_sorted_indices = np.argsort(angles)
-            
-            min_idx_pos = int(len(angles) * 0.01)
-            max_idx_pos = int(len(angles) * 0.99)
-            min_vec = OD_tissue[angle_sorted_indices[min_idx_pos]]
-            max_vec = OD_tissue[angle_sorted_indices[max_idx_pos]]
-            
-            stain_matrix = np.array([min_vec, max_vec])
-            stain_matrix = stain_matrix / np.linalg.norm(stain_matrix, axis=1, keepdims=True)
-            
-            if stain_matrix[0, 0] < stain_matrix[1, 0]:
-                stain_matrix = stain_matrix[[1, 0], :]
-            
-        except np.linalg.LinAlgError:
-            return (img * 255).astype(np.uint8)
-        
-        concentrations = np.linalg.lstsq(stain_matrix.T, OD.T, rcond=None)[0].T
-        max_concentrations = np.percentile(concentrations, 99, axis=0)
-        max_concentrations[max_concentrations == 0] = 1.0
-        concentrations = concentrations / max_concentrations
-        
-        OD_normalized = np.dot(concentrations, self.target_stains)
-        img_normalized = np.exp(-OD_normalized)
-        img_normalized = np.clip(img_normalized, 0, 1)
-        
-        result = np.ones((h * w, 3))
-        result[tissue_mask] = img_normalized
-        result = result.reshape(h, w, 3)
-        
-        return (result * 255).astype(np.uint8)
-
-
-class ReinhardNormalizer:
-    """
-    Reinhard color normalization for histopathology images.
-    """
-    def __init__(self, target_means=None, target_stds=None):
-        if target_means is None:
-            self.target_means = np.array([70.0, 0.0, 0.0])
-        else:
-            self.target_means = np.array(target_means)
-        if target_stds is None:
-            self.target_stds = np.array([10.0, 10.0, 10.0])
-        else:
-            self.target_stds = np.array(target_stds)
-    
-    def normalize(self, img):
-        img_lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
-        img_means = np.mean(img_lab, axis=(0, 1))
-        img_stds = np.std(img_lab, axis=(0, 1))
-        img_stds[img_stds == 0] = 1.0
-        img_normalized = (img_lab - img_means) / img_stds
-        img_normalized = img_normalized * self.target_stds + self.target_means
-        img_normalized = np.clip(img_normalized, 0, 255).astype(np.uint8)
-        return cv2.cvtColor(img_normalized, cv2.COLOR_LAB2RGB)
-
-
 class StainNormalizationTransform(A.ImageOnlyTransform):
     """
     Albumentations-compatible transform for stain normalization.
+    Wraps the Macenko and Reinhard normalizers.
     """
     def __init__(self, method='macenko', always_apply=False, p=1.0):
         super(StainNormalizationTransform, self).__init__(always_apply, p)
@@ -163,11 +64,12 @@ class StainNormalizationTransform(A.ImageOnlyTransform):
         self.method = method
     
     def apply(self, img, **params):
+        # Applies normalization to the input image
         return self.normalizer.normalize(img)
 
 
 # =============================================================================
-# Transforms
+# Transforms Definitions
 # =============================================================================
 
 def get_train_transforms(
@@ -180,7 +82,15 @@ def get_train_transforms(
 ):
     """
     Create Albumentations transform pipeline for training data.
+    
+    Args:
+        img_size: Target image size.
+        mean, std: Normalization statistics.
+        stain_normalization: Method ('macenko', 'reinhard') or None.
+        local: Boolean to enable on-the-fly stain normalization.
+        augment: Boolean to enable/disable data augmentation (flips, rotations, etc.).
     """
+    # If augmentation is disabled, fall back to validation-style transforms (Resize + Normalize only)
     if not augment:
         return get_val_transforms(
             img_size=img_size, mean=mean, std=std, 
@@ -193,12 +103,15 @@ def get_train_transforms(
         std = [0.229, 0.224, 0.225]
 
     transforms_list = [
+        # RandomResizedCrop is a strong geometric augmentation that avoids black borders
         A.RandomResizedCrop(size=(img_size, img_size), scale=(0.85, 1.0), ratio=(0.95, 1.05), interpolation=cv2.INTER_LINEAR),
     ]
     
+    # Add stain normalization ONLY if local=True (on-the-fly preprocessing)
     if local and stain_normalization in ['macenko', 'reinhard']:
         transforms_list.append(StainNormalizationTransform(method=stain_normalization, p=1.0))
 
+    # Standard augmentations
     transforms_list.extend([
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
@@ -211,14 +124,20 @@ def get_train_transforms(
             min_holes=1, min_height=16, min_width=16, p=0.3
         ),
         A.GaussNoise(p=0.2),
+        
         A.Normalize(mean=mean, std=std),
         ToTensorV2(),
     ])
+    
     return A.Compose(transforms_list)
 
 
 def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
                       stain_normalization: str = None, local: bool = False):
+    """
+    Create Albumentations transform pipeline for validation/test data.
+    Deterministic pipeline: Resize -> (Optional Stain Norm) -> Normalize -> Tensor.
+    """
     if mean is None:
         mean = [0.485, 0.456, 0.406]
     if std is None:
@@ -235,6 +154,7 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
         A.Normalize(mean=mean, std=std),
         ToTensorV2(),
     ])
+    
     return A.Compose(transforms_list)
 
 
@@ -243,6 +163,9 @@ def get_val_transforms(img_size: int = 224, mean: list = None, std: list = None,
 # =============================================================================
 
 def make_split(train_ds, val_pct):
+    """
+    Performs stratified train-validation split on a dataset.
+    """
     if hasattr(train_ds, "targets"):
         targets = train_ds.targets
     elif hasattr(train_ds, "labels"):
@@ -259,8 +182,12 @@ def make_split(train_ds, val_pct):
 
 
 def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
+    """
+    Creates an optimized PyTorch DataLoader.
+    """
     import os
     num_workers = 0 if os.name == 'nt' else min(4, os.cpu_count() or 1)
+    
     loader_kwargs = {
         "dataset": ds,
         "batch_size": batch_size,
@@ -280,7 +207,9 @@ def make_loader(ds, batch_size, shuffle, drop_last, sampler=None):
 # =============================================================================
 
 class CaccolaOverlay:
-    """Data augmentation class that overlays Shrek cutout."""
+    """
+    Data augmentation class that overlays a custom artifact ("caccola") on images.
+    """
     def __init__(self, caccola_path: str = "caccola.png", scale_range: tuple = (0.1, 0.3), p: float = 0.5):
         self.caccola_path = caccola_path
         self.scale_range = scale_range
@@ -303,6 +232,7 @@ class CaccolaOverlay:
         scale = random.uniform(*self.scale_range)
         target_size = int(min(img_h, img_w) * scale)
 
+        # Calculate new dimensions maintaining aspect ratio
         aspect = caccola_w / caccola_h
         if aspect > 1:
             new_w = target_size
@@ -314,6 +244,8 @@ class CaccolaOverlay:
         new_h = max(10, new_h)
 
         caccola_resized = cv2.resize(self.caccola, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        
+        # Random rotation
         angle = random.uniform(0, 360)
         center = (new_w // 2, new_h // 2)
         rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
@@ -331,6 +263,8 @@ class CaccolaOverlay:
         )
 
         rot_h, rot_w = caccola_rotated.shape[:2]
+        
+        # Random position
         max_x = img_w - rot_w // 2
         max_y = img_h - rot_h // 2
         min_x = -rot_w // 2
@@ -339,12 +273,15 @@ class CaccolaOverlay:
         y = random.randint(min_y, max(min_y, max_y))
 
         img_result = img.copy()
+        
+        # Calculate overlap coordinates
         x1_img, y1_img = max(0, x), max(0, y)
         x2_img, y2_img = min(img_w, x + rot_w), min(img_h, y + rot_h)
         x1_cac, y1_cac = max(0, -x), max(0, -y)
         x2_cac = x1_cac + (x2_img - x1_img)
         y2_cac = y1_cac + (y2_img - y1_img)
 
+        # Alpha blending
         if x2_img > x1_img and y2_img > y1_img:
             try:
                 roi = img_result[y1_img:y2_img, x1_img:x2_img]
@@ -360,7 +297,9 @@ class CaccolaOverlay:
 
 
 class FilteredImageDataset(Dataset):
-    """Custom PyTorch Dataset for loading and preprocessing."""
+    """
+    Custom PyTorch Dataset for loading and preprocessing histopathology images.
+    """
     def __init__(
         self,
         data_dir: str,
@@ -397,10 +336,8 @@ class FilteredImageDataset(Dataset):
                 classification = json.load(f)
             if exclude_shreks:
                 exclude_set.update(set(classification.get("shreks", [])))
-                print(f"Excluding {len(classification.get('shreks', []))} shrek images")
             if exclude_caccolas:
                 exclude_set.update(set(classification.get("blobs", [])))
-                print(f"Excluding {len(classification.get('blobs', []))} blob images")
 
         self.samples = []
         for _, row in labels_df.iterrows():
@@ -419,11 +356,13 @@ class FilteredImageDataset(Dataset):
         img_path, label = self.samples[idx]
         filename = os.path.basename(img_path)
         image = cv2.imread(img_path)
+        
         if image is None:
             raise ValueError(f"Failed to read image: {img_path}")
 
+        # Crop borders only if NOT skipping (i.e., use_preprocessing=True)
         if not self.skip_crop_borders:
-            image = self._crop_tissue_region(image, min_aspect_ratio=0.3)
+            image = crop_tissue_region(image, min_aspect_ratio=0.3)
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
@@ -439,46 +378,6 @@ class FilteredImageDataset(Dataset):
 
         return image, label
 
-    def _crop_tissue_region(self, img, min_aspect_ratio=0.3):
-        if img is None: return img
-        h, w = img.shape[:2]
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        saturation = hsv[:, :, 1]
-        value = hsv[:, :, 2]
-        
-        try:
-            _, sat_mask = cv2.threshold(saturation, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        except Exception:
-            _, sat_mask = cv2.threshold(saturation, 30, 255, cv2.THRESH_BINARY)
-        
-        _, value_mask = cv2.threshold(value, 20, 255, cv2.THRESH_BINARY)
-        foreground_mask = cv2.bitwise_and(sat_mask, value_mask)
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, kernel)
-        foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, kernel)
-        
-        num_labels, labels_map = cv2.connectedComponents(foreground_mask, connectivity=8)
-        if num_labels <= 1: return img
-        
-        largest_label = 1
-        largest_area = cv2.countNonZero((labels_map == 1).astype(np.uint8))
-        for label_id in range(2, num_labels):
-            area = cv2.countNonZero((labels_map == label_id).astype(np.uint8))
-            if area > largest_area:
-                largest_area = area
-                largest_label = label_id
-        
-        tissue_mask = (labels_map == largest_label).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(tissue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours: return img
-        
-        c = max(contours, key=cv2.contourArea)
-        x, y, bw, bh = cv2.boundingRect(c)
-        min_size = int(min_aspect_ratio * min(h, w))
-        if bw >= min_size and bh >= min_size:
-            return img[y : y + bh, x : x + bw]
-        return img
-
     @property
     def targets(self):
         return [label for _, label in self.samples]
@@ -490,7 +389,7 @@ class FilteredImageDataset(Dataset):
 
 def _calculate_dataset_stats(data_dir, classification_json, img_size, exclude_shreks):
     """
-    Helper function that computes dataset normalization statistics.
+    Helper function that computes dataset normalization statistics on the full dataset.
     """
     print(f"\n[DataModule] ⚠️ No stats provided. Calculating on full dataset ({img_size}x{img_size})...")
 
@@ -559,13 +458,17 @@ def prepare_dataloaders(
 ):
     """
     Complete data pipeline orchestrator.
+    Handles stats calculation, data loading, splitting, and loader creation.
     """
-    from my_lib.preprocessing import run_full_preprocessing
-
     stain_applied_offline = False
+
+    # FIX: Handle "none" string from configs
+    if isinstance(stain_normalization, str) and stain_normalization.lower() in ["none", "false", ""]:
+        stain_normalization = None
 
     # --- 1. PREPROCESSING SWITCH LOGIC ---
     if not use_preprocessing:
+        # If use_preprocessing is False, we look for a preprocessed directory
         original_data_dir = data_dir
         if not data_dir.endswith("_preprocessed"):
             preprocessed_dir = f"{data_dir}_preprocessed"
@@ -575,10 +478,12 @@ def prepare_dataloaders(
         if os.path.exists(preprocessed_dir):
             print(f"\n[DataModule] use_preprocessing=False: Switching data source to '{preprocessed_dir}'")
             data_dir = preprocessed_dir
+            # Disable local ops since data is already processed
             local = False 
             stain_normalization = None 
             stain_applied_offline = True
             
+            # Ensure classification json exists in preprocessed dir
             src_json = os.path.join(original_data_dir, os.path.basename(classification_json))
             dst_json = os.path.join(preprocessed_dir, os.path.basename(classification_json))
             if os.path.exists(src_json) and not os.path.exists(dst_json):
@@ -593,6 +498,7 @@ def prepare_dataloaders(
             stain_normalization = None
             
     else:
+        # If use_preprocessing is True, we use raw data and enable local ops
         local = True
         print(f"\n[DataModule] use_preprocessing=True: Using raw data from '{data_dir}' with on-the-fly processing.")
 
@@ -605,6 +511,7 @@ def prepare_dataloaders(
                 stats = json.load(f)
                 mean, std = stats["mean"], stats["std"]
         else:
+            # Calculate stats on the chosen data directory
             mean, std = _calculate_dataset_stats(
                 data_dir=data_dir,
                 classification_json=classification_json,
@@ -638,6 +545,7 @@ def prepare_dataloaders(
         if blob_filenames:
             print(f"Skipping caccola overlay for {len(blob_filenames)} blob images")
 
+    # Create full dataset instance for splitting
     full_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
@@ -652,6 +560,7 @@ def prepare_dataloaders(
     sss = StratifiedShuffleSplit(n_splits=1, test_size=val_split, random_state=seed)
     train_idx, val_idx = next(sss.split(indices, targets))
 
+    # Get transforms
     train_transform = get_train_transforms(
         img_size=img_size, 
         mean=mean, 
@@ -668,8 +577,11 @@ def prepare_dataloaders(
         local=local
     )
 
+    # Note: If local=True (use_preprocessing=True), skip_crop_borders=False (we crop).
+    #       If local=False (use_preprocessing=False), skip_crop_borders=True (we skip crop, assuming data is clean).
     should_skip_borders = (not local)
 
+    # Create train dataset subset
     train_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
@@ -683,6 +595,7 @@ def prepare_dataloaders(
     )
     train_subset = torch.utils.data.Subset(train_dataset, train_idx)
 
+    # Create val dataset subset
     val_dataset = FilteredImageDataset(
         data_dir=train_data_path,
         labels_csv=labels_csv_path,
@@ -694,6 +607,7 @@ def prepare_dataloaders(
     )
     val_subset = torch.utils.data.Subset(val_dataset, val_idx)
 
+    # Weighted sampler
     sampler = None
     if use_weighted_sampler:
         train_labels = [targets[i] for i in train_idx]
@@ -707,6 +621,7 @@ def prepare_dataloaders(
         )
         print(f"[DataModule] Using WeightedRandomSampler with class weights: {class_weights.tolist()}")
 
+    # Create loaders
     train_loader = make_loader(
         train_subset, batch_size=batch_size, shuffle=True, drop_last=True, sampler=sampler
     )
@@ -738,8 +653,9 @@ def prepare_dataloaders(
 
     return train_loader, val_loader, dataset_info
 
+
 # =============================================================================
-# Test Dataset
+# Test Dataset (Inference)
 # =============================================================================
 
 class TestDataset(torch.utils.data.Dataset):
@@ -761,7 +677,7 @@ class TestDataset(torch.utils.data.Dataset):
                 and not f.lower().startswith("mask")
             ]
         )
-        print(f"Test dataset: {len(self.image_files)} images (Crop borders: {self.crop_borders})")
+        print(f"Test dataset created: {len(self.image_files)} images (Crop borders: {self.crop_borders})")
 
     def __len__(self):
         return len(self.image_files)
@@ -771,8 +687,9 @@ class TestDataset(torch.utils.data.Dataset):
         img_path = os.path.join(self.test_dir, filename)
         image = self.cv2.imread(img_path)
 
+        # Apply crop only if requested (use_preprocessing=True)
         if self.crop_borders:
-            image = self._crop_black_borders(image, tol=10)
+            image = crop_tissue_region(image, min_aspect_ratio=0.3)
 
         image = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
 
@@ -781,15 +698,3 @@ class TestDataset(torch.utils.data.Dataset):
             image = transformed["image"]
 
         return image, filename
-
-    def _crop_black_borders(self, img, tol=10):
-        if img is None: return img
-        gray = self.cv2.cvtColor(img, self.cv2.COLOR_BGR2GRAY)
-        _, mask = self.cv2.threshold(gray, tol, 255, self.cv2.THRESH_BINARY)
-        contours, _ = self.cv2.findContours(mask, self.cv2.RETR_EXTERNAL, self.cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
-            c = max(contours, key=self.cv2.contourArea)
-            x, y, w, h = self.cv2.boundingRect(c)
-            if w > 50 and h > 50:
-                return img[y : y + h, x : x + w]
-        return img
