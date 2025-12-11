@@ -18,6 +18,7 @@ runs/
 *.npy
 models/
 logits_folder/
+data_preprocessed/
 
 # Ignora output e dataset
 predictions.csv
