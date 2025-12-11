@@ -125,12 +125,12 @@ def train_xgboost_head(model, train_loader, val_loader, dataset_info, device, hy
         os.makedirs("models", exist_ok=True)
         # Salviamo con un nome standard per trovarlo facilmente in inferenza
         save_path = f"models/{hyperparams_dict['experiment_name']}_xgboost.json"
-        xgb_clf.save_model(save_path)
+        xgb_clf.get_booster().save_model(save_path)
         print(f"XGBoost model saved to: {save_path}")
     else:
         print(f"CNN ({cnn_best_f1:.4f}) is better. XGBoost model NOT saved as default.")
         # Salviamo comunque come _xgboost_candidate.json se volessi forzarlo
-        xgb_clf.save_model(f"models/{hyperparams_dict['experiment_name']}_xgboost_candidate.json")
+        xgb_clf.get_booster().save_model(f"models/{hyperparams_dict['experiment_name']}_xgboost_candidate.json")
 
 # --- Tuning Optuna ---
 def tune_xgboost_head(model, train_loader, val_loader, dataset_info, device, hyperparams_dict, n_trials=20):
@@ -195,7 +195,7 @@ def tune_xgboost_head(model, train_loader, val_loader, dataset_info, device, hyp
     final_clf.fit(X_train, y_train, eval_set=[(X_val, y_val)], early_stopping_rounds=50, verbose=False)
     
     save_path = f"models/{hyperparams_dict['experiment_name']}_xgboost.json"
-    final_clf.save_model(save_path)
+    final_clf.get_booster().save_model(save_path)
     print(f"Best XGBoost model saved to: {save_path}")
     
     return final_clf, study.best_value
