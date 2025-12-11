@@ -993,13 +993,13 @@ class TiledImageDataset(Dataset):
                         hue=0.005,  # Small hue shift for stain variation
                     ),
                     # Advanced transforms
-                    transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.2),
-                    transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
-                    transforms.RandomAffine(
-                        degrees=0,
-                        translate=(0.1, 0.1),  # Slight translations
-                        scale=(0.9, 1.1),  # Slight zoom
-                    ),
+                    # transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.2),
+                    # transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
+                    # transforms.RandomAffine(
+                    #    degrees=0,
+                    #    translate=(0.1, 0.1),  # Slight translations
+                    #    scale=(0.9, 1.1),  # Slight zoom
+                    # ),
                 ]
             )
         else:
