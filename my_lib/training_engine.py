@@ -517,7 +517,6 @@ def run_experiment(
 
     # Get augmentation setting from hyperparams (default: enabled)
     enable_augmentation = hyperparams.get("enable_augmentation", True)
-    augment_prob = hyperparams.get("augment_prob", 0.8)
     preload_in_memory = hyperparams.get("preload_in_memory", False)
 
     train_loader, val_loader, dataset_info = prepare_tiled_dataloaders(
@@ -525,7 +524,6 @@ def run_experiment(
         batch_size=batch_size,
         val_split=val_split,
         enable_augmentation=enable_augmentation,
-        augment_prob=augment_prob,
         seed=seed,
         preload_in_memory=preload_in_memory,
     )
