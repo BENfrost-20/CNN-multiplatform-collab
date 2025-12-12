@@ -413,6 +413,7 @@ def run_experiment(
             - weight_decay (float): AdamW weight decay (default: 1e-4)
             - l1_lambda (float): L1 regularization coefficient (default: 0.0)
             - l2_lambda (float): L2 regularization coefficient (default: 0.0)
+            - label_smoothing (float): Label smoothing factor for CrossEntropyLoss (default: 0.0)
             - patience (int): Early stopping patience, 0 to disable (default: 10)
             - evaluation_metric (str): Metric to monitor for early stopping (default: "val_f1")
             - seed (int): Random seed (default: 42)
@@ -441,6 +442,7 @@ def run_experiment(
         "weight_decay": 1e-4,
         "l1_lambda": 0.0,
         "l2_lambda": 0.0,
+        "label_smoothing": 0.0,
         "patience": 10,
         "evaluation_metric": "val_f1",
         "seed": 42,
@@ -474,6 +476,7 @@ def run_experiment(
     weight_decay = hyperparams["weight_decay"]
     l1_lambda = hyperparams["l1_lambda"]
     l2_lambda = hyperparams["l2_lambda"]
+    label_smoothing = hyperparams["label_smoothing"]
     patience = hyperparams["patience"]
     evaluation_metric = hyperparams["evaluation_metric"]
     seed = hyperparams["seed"]
@@ -561,7 +564,7 @@ def run_experiment(
     # =========================================================================
     # 3. Setup Training Components
     # =========================================================================
-    criterion = torch.nn.CrossEntropyLoss()
+    criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
 
     # Only optimize trainable parameters (attention + classifier)
     trainable_params_list = [p for p in model.parameters() if p.requires_grad]
@@ -589,6 +592,7 @@ def run_experiment(
     logger.info(f"Learning rate: {lr}")
     logger.info(f"Batch size: {batch_size} (grad accumulation: {accumulation_steps}x)")
     logger.info(f"Weight decay: {weight_decay}")
+    logger.info(f"Label smoothing: {label_smoothing}")
 
     model, history = fit(
         model=model,
@@ -962,7 +966,7 @@ def run_inference(
         test_dataset,
         batch_size=1,  # Must be 1 for variable tile counts
         shuffle=False,
-        num_workers=4,
+        num_workers=2,
         pin_memory=True,
     )
 
