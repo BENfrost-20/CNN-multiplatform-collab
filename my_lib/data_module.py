@@ -951,7 +951,6 @@ class TiledImageDataset(Dataset):
         data_dir: str,
         labels_csv: str,
         training: bool = True,
-        augment_prob: float = 0.8,
         enable_augmentation: bool = True,
         preload_in_memory: bool = False,
     ):
@@ -960,13 +959,11 @@ class TiledImageDataset(Dataset):
             data_dir: Path to directory with preprocessed .pt files
             labels_csv: Path to labels CSV file
             training: If True, apply aggressive augmentation during __getitem__
-            augment_prob: Probability of applying augmentation (default 0.8)
             enable_augmentation: If False, disable all augmentation even if training=True (default True)
             preload_in_memory: If True, load all data into RAM at initialization (faster but memory intensive)
         """
         self.data_dir = data_dir
         self.training = training
-        self.augment_prob = augment_prob
         self.enable_augmentation = enable_augmentation
         self.preload_in_memory = preload_in_memory
 
@@ -983,27 +980,11 @@ class TiledImageDataset(Dataset):
         if self.training and self.enable_augmentation:
             self.augmentation = transforms.Compose(
                 [
+                    # Automatic augmentation
+                    transforms.TrivialAugmentWide(),
                     # Geometric transforms
                     transforms.RandomHorizontalFlip(p=0.2),
                     transforms.RandomVerticalFlip(p=0.2),
-                    transforms.RandomRotation(
-                        degrees=5
-                    ),  # H&E slides can be at any angle
-                    # Color augmentation (critical for histopathology - staining variations)
-                    transforms.ColorJitter(
-                        brightness=0.1,  # Staining intensity variation
-                        contrast=0.1,  # Scanner/staining differences
-                        saturation=0.1,  # H&E saturation varies
-                        hue=0.005,  # Small hue shift for stain variation
-                    ),
-                    # Advanced transforms
-                    # transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.2),
-                    # transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
-                    # transforms.RandomAffine(
-                    #    degrees=0,
-                    #    translate=(0.1, 0.1),  # Slight translations
-                    #    scale=(0.9, 1.1),  # Slight zoom
-                    # ),
                 ]
             )
         else:
@@ -1081,7 +1062,6 @@ class TiledImageDataset(Dataset):
         if (
             self.training
             and self.augmentation is not None
-            and random.random() < self.augment_prob
         ):
             # Apply same augmentation to all tiles from this image
             augmented_tiles = []
@@ -1319,7 +1299,6 @@ def prepare_tiled_dataloaders(
     labels_csv: str = None,
     batch_size: int = 1,
     val_split: float = 0.2,
-    augment_prob: float = 0.8,
     enable_augmentation: bool = True,
     preload_in_memory: bool = False,
     seed: int = 42,
@@ -1337,7 +1316,6 @@ def prepare_tiled_dataloaders(
         labels_csv: Path to labels CSV (default: data_dir/../train_labels_clean.csv)
         batch_size: Batch size (default 1 since tile count varies)
         val_split: Fraction of data to use for validation
-        augment_prob: Probability of applying augmentation to training samples (default 0.8)
         enable_augmentation: If False, disable all augmentation even for training (default True)
         preload_in_memory: If True, load all data into RAM at initialization (faster, requires 16GB+ GPU)
         seed: Random seed for reproducibility
@@ -1354,7 +1332,6 @@ def prepare_tiled_dataloaders(
         data_dir=data_dir,
         labels_csv=labels_csv,
         training=True,
-        augment_prob=augment_prob,
         enable_augmentation=enable_augmentation,
         preload_in_memory=preload_in_memory,
     )
@@ -1406,7 +1383,7 @@ def prepare_tiled_dataloaders(
         "train_size": len(train_idx),
         "val_size": len(val_idx),
         "augmentation": "enabled"
-        if (enable_augmentation and augment_prob > 0)
+        if (enable_augmentation)
         else "disabled",
         "preloaded": preload_in_memory,
     }
