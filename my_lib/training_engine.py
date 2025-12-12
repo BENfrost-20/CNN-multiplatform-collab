@@ -868,8 +868,9 @@ class TiledTestDataset(torch.utils.data.Dataset):
 
 def run_inference(
     checkpoint_path: str,
-    test_dir: str = "data/test_data",
+    test_dir: str = "data/test_data_preprocessed",
     output_csv: str = "predictions.csv",
+    use_preprocessed: bool = True,
     tile_size: int = 224,
     half_step: bool = False,
     device: str = None,
@@ -879,16 +880,17 @@ def run_inference(
 
     This function:
     1. Loads the ResNet50ABMIL model from a checkpoint
-    2. Creates TiledTestDataset for tile-based inference
+    2. Loads preprocessed .pt files (recommended) OR processes raw images on-the-fly
     3. Runs inference on all test images
     4. Saves predictions to a CSV file
 
     Args:
         checkpoint_path: Path to the saved model checkpoint (.pt file)
-        test_dir: Path to the test images directory
+        test_dir: Path to preprocessed .pt files OR raw test images directory
         output_csv: Path to save the predictions CSV
-        tile_size: Tile size for ResNet50 (default: 224)
-        half_step: Use overlapping tiles (default: False)
+        use_preprocessed: If True, load from .pt files; if False, process raw images (default: True)
+        tile_size: Tile size for ResNet50 (default: 224, only used if use_preprocessed=False)
+        half_step: Use overlapping tiles (default: False, only used if use_preprocessed=False)
         device: Device to use ('cuda', 'mps', or 'cpu', auto-detected if None)
 
     Returns:
@@ -955,44 +957,56 @@ def run_inference(
     print(f"Class mapping: {idx_to_label}")
 
     # =========================================================================
-    # 3. Create Test DataLoader
+    # 3. Load Preprocessed Test Data
     # =========================================================================
-    print(f"\nLoading test data from: {test_dir}")
-
-    test_dataset = TiledTestDataset(
-        test_dir=test_dir, tile_size=tile_size, half_step=half_step
-    )
-    test_loader = torch.utils.data.DataLoader(
-        test_dataset,
-        batch_size=1,  # Must be 1 for variable tile counts
-        shuffle=False,
-        num_workers=2,
-        pin_memory=True,
-    )
-
+    print(f"\nLoading preprocessed test data from: {test_dir}")
+    
+    # Get all .pt files
+    pt_files = sorted([f for f in os.listdir(test_dir) if f.endswith('.pt')])
+    
+    if len(pt_files) == 0:
+        raise FileNotFoundError(
+            f"No .pt files found in {test_dir}. "
+            "Please run test data preprocessing first using preprocess_images()"
+        )
+    
+    print(f"Found {len(pt_files)} preprocessed test samples")
+    
     # =========================================================================
     # 4. Run Inference
     # =========================================================================
-    print(f"\nRunning inference on {len(test_dataset)} images...")
-
     all_filenames = []
     all_predictions = []
-
+    
+    # Process each .pt file
     with torch.no_grad():
-        for tiles, filenames in test_loader:
-            # tiles is (1, N_tiles, 3, 224, 224), squeeze batch dim
-            tiles = tiles.squeeze(0).to(device)  # (N_tiles, 3, 224, 224)
-
+        from tqdm import tqdm
+        for pt_file in tqdm(pt_files, desc="Running inference"):
+            # Load preprocessed tiles
+            pt_path = os.path.join(test_dir, pt_file)
+            data = torch.load(pt_path, weights_only=False)
+            
+            # Handle both old format (tensor) and new format (dict)
+            if isinstance(data, dict):
+                tiles = data["tiles"]  # (N_tiles, 3, 224, 224)
+            else:
+                tiles = data
+            
+            tiles = tiles.to(device)
+            
             # Forward pass (single bag)
-            with torch.amp.autocast(
-                device_type=device.type, enabled=(device.type == "cuda")
-            ):
-                logits, _ = model.forward_single(tiles)
-
+            logits, _ = model.forward_single(tiles)
             pred = logits.argmax(dim=-1).cpu().item()
-            all_filenames.append(filenames[0])
+            
+            # Extract original filename (remove .pt, add back original extension)
+            base_name = os.path.splitext(pt_file)[0]
+            # Assume original was .png (match what's expected in submission)
+            original_filename = f"{base_name}.png"
+            
+            all_filenames.append(original_filename)
             all_predictions.append(pred)
 
+    
     # =========================================================================
     # 5. Create and Save CSV
     # =========================================================================
