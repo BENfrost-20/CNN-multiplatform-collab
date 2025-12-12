@@ -482,6 +482,7 @@ def run_experiment(
     seed = hyperparams["seed"]
     verbose = hyperparams["verbose"]
     accumulation_steps = hyperparams["accumulation_steps"]
+    use_class_weights = hyperparams.get("use_class_weights", False)
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -534,6 +535,13 @@ def run_experiment(
     logger.info(f"Train samples: {len(train_loader.dataset)}")
     logger.info(f"Val samples: {len(val_loader.dataset)}")
     logger.info(f"Augmentation: {dataset_info['augmentation']}")
+    
+    # Log class distribution and weights
+    if "class_weights" in dataset_info:
+        logger.info("\nClass weights (inverse frequency):")
+        for idx, label in dataset_info['idx_to_label'].items():
+            weight = dataset_info['class_weights'][idx].item()
+            logger.info(f"  {label} (class {idx}): {weight:.4f}")
 
     # =========================================================================
     # 2. Create ResNet50ABMIL Model
@@ -564,7 +572,25 @@ def run_experiment(
     # =========================================================================
     # 3. Setup Training Components
     # =========================================================================
-    criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    logger.info("\n" + "=" * 60)
+    logger.info("LOSS CRITERION")
+    logger.info("=" * 60)
+    
+    # Setup loss criterion with optional class weights
+    class_weights_tensor = None
+    if use_class_weights and "class_weights" in dataset_info:
+        class_weights_tensor = dataset_info["class_weights"].to(device)
+        criterion = torch.nn.CrossEntropyLoss(
+            weight=class_weights_tensor,
+            label_smoothing=label_smoothing
+        )
+        logger.info("Using weighted CrossEntropyLoss")
+        logger.info(f"Class weights: {class_weights_tensor.cpu().numpy()}")
+        logger.info(f"Label smoothing: {label_smoothing}")
+    else:
+        criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+        logger.info("Using standard CrossEntropyLoss (no class weights)")
+        logger.info(f"Label smoothing: {label_smoothing}")
 
     # Only optimize trainable parameters (attention + classifier)
     trainable_params_list = [p for p in model.parameters() if p.requires_grad]

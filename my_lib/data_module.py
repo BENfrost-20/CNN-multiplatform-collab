@@ -1290,6 +1290,59 @@ class CaccolaOverlay:
 
 
 # =============================================================================
+# Utility Functions
+# =============================================================================
+
+
+def compute_class_weights(labels_csv: str, method: str = "inverse_frequency") -> torch.Tensor:
+    """
+    Compute class weights for handling class imbalance.
+
+    Args:
+        labels_csv: Path to labels CSV file
+        method: Method for computing weights:
+            - "inverse_frequency": weight = total_samples / (num_classes * class_count)
+            - "balanced": weight = 1 / class_count (normalized)
+
+    Returns:
+        Tensor of class weights ordered by class index
+    """
+    import pandas as pd
+    
+    # Load labels
+    df = pd.read_csv(labels_csv)
+    
+    # Get class counts
+    class_counts = df['label'].value_counts()
+    total_samples = len(df)
+    num_classes = len(class_counts)
+    
+    # Create label encoding (same order as TiledImageDataset)
+    unique_labels = sorted(df['label'].unique())
+    label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
+    
+    # Compute weights based on method
+    if method == "inverse_frequency":
+        # Weight inversely proportional to class frequency
+        weights = torch.zeros(num_classes)
+        for label, idx in label_to_idx.items():
+            count = class_counts[label]
+            weights[idx] = total_samples / (num_classes * count)
+    elif method == "balanced":
+        # Simply 1/count normalized
+        weights = torch.zeros(num_classes)
+        for label, idx in label_to_idx.items():
+            count = class_counts[label]
+            weights[idx] = 1.0 / count
+        # Normalize to sum to num_classes
+        weights = weights / weights.sum() * num_classes
+    else:
+        raise ValueError(f"Unknown method: {method}")
+    
+    return weights
+
+
+# =============================================================================
 # Main Pipeline Function
 # =============================================================================
 
@@ -1375,6 +1428,9 @@ def prepare_tiled_dataloaders(
 
     val_loader = DataLoader(val_subset, shuffle=False, **base_loader_kwargs)
 
+    # Compute class weights for handling imbalance
+    class_weights = compute_class_weights(labels_csv, method="inverse_frequency")
+    
     # Dataset info
     dataset_info = {
         "num_classes": train_dataset.num_classes,
@@ -1386,6 +1442,7 @@ def prepare_tiled_dataloaders(
         if (enable_augmentation)
         else "disabled",
         "preloaded": preload_in_memory,
+        "class_weights": class_weights,
     }
 
     return train_loader, val_loader, dataset_info
