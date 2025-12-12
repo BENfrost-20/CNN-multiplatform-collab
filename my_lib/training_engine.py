@@ -5,6 +5,7 @@ from datetime import datetime
 
 import numpy as np
 import torch
+from lion_pytorch import Lion
 from sklearn.metrics import f1_score
 
 try:
@@ -410,7 +411,7 @@ def run_experiment(
             - val_split (float): Fraction for validation set (default: 0.2)
             - epochs (int): Maximum training epochs (default: 5)
             - lr (float): Learning rate (default: 1e-4)
-            - weight_decay (float): AdamW weight decay (default: 1e-4)
+            - weight_decay (float): Lion weight decay (default: 1e-4)
             - l1_lambda (float): L1 regularization coefficient (default: 0.0)
             - l2_lambda (float): L2 regularization coefficient (default: 0.0)
             - label_smoothing (float): Label smoothing factor for CrossEntropyLoss (default: 0.0)
@@ -594,11 +595,12 @@ def run_experiment(
 
     # Only optimize trainable parameters (attention + classifier)
     trainable_params_list = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(
+    optimizer = Lion(
         trainable_params_list,
         lr=lr,
         weight_decay=weight_decay,
     )
+    logger.info(f"Using Lion optimizer with lr={lr}, weight_decay={weight_decay}")
     scaler = torch.amp.GradScaler(enabled=(device.type == "cuda"))
 
     # TensorBoard writer

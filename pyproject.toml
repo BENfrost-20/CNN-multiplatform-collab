@@ -10,6 +10,7 @@ dependencies = [
     "hf-transfer>=0.1.9",
     "ipykernel>=6.29.5",
     "kaggle>=1.7.4.5",
+    "lion-pytorch>=0.2.2",
     "matplotlib>=3.7.5",
     "numpy>=1.24.4",
     "opencv-python>=4.11.0.86",
