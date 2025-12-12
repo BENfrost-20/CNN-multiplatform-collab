@@ -514,6 +514,7 @@ def preprocess_images(
     std: list = None,
     save_visualizations: bool = False,
     viz_dir: str = None,
+    verbose: bool = False
 ):
     """
     Preprocess all images: crop, remove background, extract tiles, normalize, save as .pt files.
@@ -629,20 +630,21 @@ def preprocess_images(
         "pruned_tiles": 0,
     }
 
-    print(f"\nPreprocessing images from {input_dir}...")
-    print(f"Output directory: {output_dir}")
-    print(f"Tile size: {tile_size}x{tile_size}, Stride: {stride}")
-    print(f"Background removal: {'enabled' if remove_bg else 'disabled'}")
-    print(f"Spec removal: {'enabled' if remove_specs else 'disabled'}")
-    print(
-        f"Tissue threshold: {tissue_threshold * 100:.1f}% (tiles with less tissue will be pruned)"
-    )
-    print(f"ROI mask filtering: {'enabled' if use_roi_masks else 'disabled'}")
-    if use_roi_masks:
+    if verbose:
+        print(f"\nPreprocessing images from {input_dir}...")
+        print(f"Output directory: {output_dir}")
+        print(f"Tile size: {tile_size}x{tile_size}, Stride: {stride}")
+        print(f"Background removal: {'enabled' if remove_bg else 'disabled'}")
+        print(f"Spec removal: {'enabled' if remove_specs else 'disabled'}")
         print(
-            f"ROI threshold: {roi_threshold * 100:.1f}% (tiles with less ROI will be pruned)"
+            f"Tissue threshold: {tissue_threshold * 100:.1f}% (tiles with less tissue will be pruned)"
         )
-    print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
+        print(f"ROI mask filtering: {'enabled' if use_roi_masks else 'disabled'}")
+        if use_roi_masks:
+            print(
+                f"ROI threshold: {roi_threshold * 100:.1f}% (tiles with less ROI will be pruned)"
+            )
+        print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
 
     for _, row in tqdm(labels_df.iterrows(), total=len(labels_df), desc="Processing"):
         filename = row["sample_index"]
@@ -672,7 +674,8 @@ def preprocess_images(
                     # Binarize mask (255 -> 1, 0 -> 0)
                     roi_mask = (roi_mask > 127).astype(np.uint8)
             else:
-                print(f"\nWarning: ROI mask not found for {filename}: {mask_path}")
+                if verbose:
+                    print(f"\nWarning: ROI mask not found for {filename}: {mask_path}")
 
         try:
             # Load image
@@ -797,7 +800,7 @@ def preprocess_images(
 
                         # Warning if tile has ROI but was pruned (likely due to tissue threshold)
                         if use_roi_masks and roi_mask is not None:
-                            if roi_fraction > 0 and not tissue_accepted:
+                            if roi_fraction > 0 and not tissue_accepted and verbose:
                                 print(
                                     f"\nWarning: Tile with {roi_fraction * 100:.2f}% ROI pruned in {filename} at (y={y}, x={x}) - failed tissue threshold ({tissue_fraction * 100:.2f}% < {tissue_threshold * 100:.1f}%)"
                                 )
@@ -859,12 +862,14 @@ def preprocess_images(
                     )
 
                 except Exception as viz_error:
-                    print(
-                        f"\nWarning: Failed to save visualizations for {filename}: {viz_error}"
-                    )
+                    if verbose:
+                        print(
+                            f"\nWarning: Failed to save visualizations for {filename}: {viz_error}"
+                        )
 
         except Exception as e:
-            print(f"\nError processing {filename}: {e}")
+            if verbose:
+                print(f"\nError processing {filename}: {e}")
             stats["failed"] += 1
 
     # Copy labels CSV to output directory (only for processed images)
@@ -928,7 +933,6 @@ def preprocess_images(
 # =============================================================================
 # Tiled Dataset (Simplified)
 # =============================================================================
-
 
 class TiledImageDataset(Dataset):
     """
@@ -1375,25 +1379,24 @@ def prepare_tiled_dataloaders(
 
     # Create DataLoaders with custom collate function
     # Note: num_workers should be 0 when preloading in memory to avoid multiprocessing overhead
-    num_workers = 0 if preload_in_memory else max(2, min(4, os.cpu_count() or 2))
+    num_workers = 0 if preload_in_memory else max(2, min(8, os.cpu_count() or 2))
 
-    train_loader = DataLoader(
-        train_subset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=tiled_collate_fn,
-    )
+    # Avoid passing prefetch_factor/persistent_workers when num_workers==0 (PyTorch raises)
+    base_loader_kwargs = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": True,
+        "collate_fn": tiled_collate_fn,
+    }
+    if num_workers > 0:
+        base_loader_kwargs.update(
+            persistent_workers=True,  # keep workers alive across epochs
+            prefetch_factor=64,  # batches queued per worker
+        )
 
-    val_loader = DataLoader(
-        val_subset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=tiled_collate_fn,
-    )
+    train_loader = DataLoader(train_subset, shuffle=True, **base_loader_kwargs)
+
+    val_loader = DataLoader(val_subset, shuffle=False, **base_loader_kwargs)
 
     # Dataset info
     dataset_info = {

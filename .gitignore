@@ -28,3 +28,4 @@ __pycache__/
 other_data
 experiment_log
 *.csv
+cam_visualizations

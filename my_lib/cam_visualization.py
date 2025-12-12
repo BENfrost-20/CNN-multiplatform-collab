@@ -494,7 +494,6 @@ def visualize_attention_only(
         plt.savefig(save_path, dpi=150, bbox_inches="tight")
         print(f"Saved attention visualization to {save_path}")
 
-    plt.show()
 
 
 def analyze_sample_with_cam(

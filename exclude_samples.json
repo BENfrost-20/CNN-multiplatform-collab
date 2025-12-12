@@ -1,5 +1,0 @@
-{
-  "excluded_samples": [
-      ],
-  "_comment": "Add image filenames here that should be excluded from preprocessing. Example: 'sample_123.jpg', 'image_456.png', etc."
-}
