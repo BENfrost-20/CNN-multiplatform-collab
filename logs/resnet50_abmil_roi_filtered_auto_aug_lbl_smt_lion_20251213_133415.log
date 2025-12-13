@@ -1,0 +1,88 @@
+2025-12-13 13:34:15,460 - INFO - ============================================================
+2025-12-13 13:34:15,460 - INFO - EXPERIMENT: resnet50_abmil_roi_filtered_auto_aug_lbl_smt_lion
+2025-12-13 13:34:15,461 - INFO - ============================================================
+2025-12-13 13:34:15,462 - INFO - Log file: logs/resnet50_abmil_roi_filtered_auto_aug_lbl_smt_lion_20251213_133415.log
+2025-12-13 13:34:15,462 - INFO - Device: CUDA GPU
+2025-12-13 13:34:15,619 - INFO - 
+============================================================
+2025-12-13 13:34:15,621 - INFO - DATA LOADING
+2025-12-13 13:34:15,622 - INFO - ============================================================
+2025-12-13 13:34:15,678 - INFO - Train samples: 464
+2025-12-13 13:34:15,678 - INFO - Val samples: 117
+2025-12-13 13:34:15,679 - INFO - Augmentation: enabled
+2025-12-13 13:34:15,680 - INFO - 
+Class weights (inverse frequency):
+2025-12-13 13:34:15,683 - INFO -   HER2(+) (class 0): 0.9683
+2025-12-13 13:34:15,684 - INFO -   Luminal A (class 1): 0.9193
+2025-12-13 13:34:15,685 - INFO -   Luminal B (class 2): 0.7120
+2025-12-13 13:34:15,686 - INFO -   Triple negative (class 3): 2.1051
+2025-12-13 13:34:15,686 - INFO - 
+============================================================
+2025-12-13 13:34:15,687 - INFO - MODEL INITIALIZATION
+2025-12-13 13:34:15,688 - INFO - ============================================================
+2025-12-13 13:34:21,400 - INFO - Architecture: ResNet50-ABMIL
+2025-12-13 13:34:21,400 - INFO - Total params: 25,082,949
+2025-12-13 13:34:21,401 - INFO - Trainable params: 1,574,917
+2025-12-13 13:34:21,402 - INFO - Backbone: Frozen
+2025-12-13 13:34:21,402 - INFO - 
+============================================================
+2025-12-13 13:34:21,403 - INFO - LOSS CRITERION
+2025-12-13 13:34:21,403 - INFO - ============================================================
+2025-12-13 13:34:21,404 - INFO - Using weighted CrossEntropyLoss
+2025-12-13 13:34:21,406 - INFO - Class weights: [0.9683333 0.9193038 0.7120098 2.1050725]
+2025-12-13 13:34:21,406 - INFO - Label smoothing: 0.1
+2025-12-13 13:34:21,407 - INFO - Using Lion optimizer with lr=0.0001, weight_decay=0.0001
+2025-12-13 13:34:21,409 - INFO - TensorBoard: runs/resnet50_abmil_roi_filtered_auto_aug_lbl_smt_lion
+2025-12-13 13:34:21,410 - INFO - 
+============================================================
+2025-12-13 13:34:21,410 - INFO - TRAINING
+2025-12-13 13:34:21,411 - INFO - ============================================================
+2025-12-13 13:34:21,412 - INFO - Learning rate: 0.0001
+2025-12-13 13:34:21,412 - INFO - Batch size: 1 (grad accumulation: 16x)
+2025-12-13 13:34:21,413 - INFO - Weight decay: 0.0001
+2025-12-13 13:34:21,414 - INFO - Label smoothing: 0.1
+2025-12-13 13:34:21,414 - INFO - 
+Training for 50 epochs (patience=10)...
+2025-12-13 13:34:57,813 - INFO - Epoch   1/50 | Train Loss: 1.4080, F1: 0.2636 | Val Loss: 1.3996, F1: 0.1819
+2025-12-13 13:34:58,416 - INFO -   ✓ New best val_f1: 0.1819
+2025-12-13 13:35:23,312 - INFO - Epoch   2/50 | Train Loss: 1.4084, F1: 0.1827 | Val Loss: 1.3985, F1: 0.1819
+2025-12-13 13:35:48,803 - INFO - Epoch   3/50 | Train Loss: 1.4052, F1: 0.2095 | Val Loss: 1.4022, F1: 0.1819
+2025-12-13 13:36:16,486 - INFO - Epoch   4/50 | Train Loss: 1.4080, F1: 0.1827 | Val Loss: 1.4001, F1: 0.1819
+2025-12-13 13:36:43,442 - INFO - Epoch   5/50 | Train Loss: 1.4002, F1: 0.2175 | Val Loss: 1.4020, F1: 0.1830
+2025-12-13 13:36:43,860 - INFO -   ✓ New best val_f1: 0.1830
+2025-12-13 13:37:06,383 - INFO - Epoch   6/50 | Train Loss: 1.4050, F1: 0.1995 | Val Loss: 1.4017, F1: 0.1819
+2025-12-13 13:37:32,696 - INFO - Epoch   7/50 | Train Loss: 1.3977, F1: 0.1827 | Val Loss: 1.3995, F1: 0.1819
+2025-12-13 13:37:59,277 - INFO - Epoch   8/50 | Train Loss: 1.3998, F1: 0.1827 | Val Loss: 1.4010, F1: 0.1819
+2025-12-13 13:38:23,163 - INFO - Epoch   9/50 | Train Loss: 1.3993, F1: 0.1914 | Val Loss: 1.4016, F1: 0.2129
+2025-12-13 13:38:27,651 - INFO -   ✓ New best val_f1: 0.2129
+2025-12-13 13:38:53,410 - INFO - Epoch  10/50 | Train Loss: 1.3943, F1: 0.1824 | Val Loss: 1.4025, F1: 0.1830
+2025-12-13 13:39:20,807 - INFO - Epoch  11/50 | Train Loss: 1.3930, F1: 0.1864 | Val Loss: 1.4032, F1: 0.2685
+2025-12-13 13:39:21,782 - INFO -   ✓ New best val_f1: 0.2685
+2025-12-13 13:39:49,676 - INFO - Epoch  12/50 | Train Loss: 1.3912, F1: 0.2077 | Val Loss: 1.4100, F1: 0.1707
+2025-12-13 13:40:18,350 - INFO - Epoch  13/50 | Train Loss: 1.3885, F1: 0.2312 | Val Loss: 1.4075, F1: 0.2085
+2025-12-13 13:40:43,972 - INFO - Epoch  14/50 | Train Loss: 1.3902, F1: 0.2196 | Val Loss: 1.4015, F1: 0.1957
+2025-12-13 13:41:12,489 - INFO - Epoch  15/50 | Train Loss: 1.3888, F1: 0.2179 | Val Loss: 1.4005, F1: 0.1933
+2025-12-13 13:41:40,434 - INFO - Epoch  16/50 | Train Loss: 1.3847, F1: 0.2443 | Val Loss: 1.4071, F1: 0.2229
+2025-12-13 13:42:09,267 - INFO - Epoch  17/50 | Train Loss: 1.3873, F1: 0.2574 | Val Loss: 1.4088, F1: 0.2468
+2025-12-13 13:42:38,183 - INFO - Epoch  18/50 | Train Loss: 1.3858, F1: 0.2588 | Val Loss: 1.4103, F1: 0.3011
+2025-12-13 13:42:39,767 - INFO -   ✓ New best val_f1: 0.3011
+2025-12-13 13:43:08,897 - INFO - Epoch  19/50 | Train Loss: 1.3852, F1: 0.2371 | Val Loss: 1.4073, F1: 0.2369
+2025-12-13 13:43:34,337 - INFO - Epoch  20/50 | Train Loss: 1.3866, F1: 0.2831 | Val Loss: 1.4117, F1: 0.2353
+2025-12-13 13:44:03,159 - INFO - Epoch  21/50 | Train Loss: 1.3831, F1: 0.2504 | Val Loss: 1.4149, F1: 0.2383
+2025-12-13 13:44:32,409 - INFO - Epoch  22/50 | Train Loss: 1.3822, F1: 0.3209 | Val Loss: 1.4156, F1: 0.2083
+2025-12-13 13:45:01,293 - INFO - Epoch  23/50 | Train Loss: 1.3801, F1: 0.2721 | Val Loss: 1.4195, F1: 0.2481
+2025-12-13 13:45:30,412 - INFO - Epoch  24/50 | Train Loss: 1.3856, F1: 0.2982 | Val Loss: 1.4353, F1: 0.1875
+2025-12-13 13:45:56,966 - INFO - Epoch  25/50 | Train Loss: 1.3790, F1: 0.3317 | Val Loss: 1.4086, F1: 0.2698
+2025-12-13 13:46:26,456 - INFO - Epoch  26/50 | Train Loss: 1.3667, F1: 0.2646 | Val Loss: 1.4150, F1: 0.2477
+2025-12-13 13:46:55,730 - INFO - Epoch  27/50 | Train Loss: 1.3682, F1: 0.2966 | Val Loss: 1.4308, F1: 0.1864
+2025-12-13 13:47:25,144 - INFO - Epoch  28/50 | Train Loss: 1.3694, F1: 0.2863 | Val Loss: 1.4335, F1: 0.2208
+2025-12-13 13:47:25,149 - INFO - 
+Early stopping at epoch 28 (no improvement for 10 epochs)
+2025-12-13 13:47:27,007 - INFO - Restored best model from epoch 18 (val_f1=0.3011)
+2025-12-13 13:47:27,020 - INFO - \n============================================================
+2025-12-13 13:47:27,022 - INFO - TRAINING COMPLETE
+2025-12-13 13:47:27,023 - INFO - ============================================================
+2025-12-13 13:47:27,024 - INFO - Best Val F1: 0.3011 (epoch 18)
+2025-12-13 13:47:27,053 - INFO - Model saved: models/resnet50_abmil_roi_filtered_auto_aug_lbl_smt_lion_checkpoint.pt
+2025-12-13 13:47:27,054 - INFO - Log file: logs/resnet50_abmil_roi_filtered_auto_aug_lbl_smt_lion_20251213_133415.log
+2025-12-13 13:47:27,072 - INFO - ============================================================\n

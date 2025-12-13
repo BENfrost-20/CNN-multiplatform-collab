@@ -55,6 +55,66 @@ def set_global_seed(seed: int):
     torch.backends.cudnn.benchmark = False
     print(f"Global seed set to {seed}")
 
+# Auto-generate experiment name based on settings
+def generate_experiment_name(preprocessing_dict, hyperparams_dict, model_params_dict):
+    """
+    Generate a descriptive experiment name based on configuration.
+    Format: resnet50_abmil_<preprocessing>_<training>_<model>
+    """
+    parts = ["resnet50_abmil"]
+    
+    # Preprocessing info
+    prep_parts = []
+    if preprocessing_dict.get("use_roi_masks", False):
+        prep_parts.append(f"roi{int(preprocessing_dict.get('roi_threshold', 0.01) * 100)}")
+    if preprocessing_dict.get("stride", 224) < preprocessing_dict.get("tile_size", 224):
+        overlap = preprocessing_dict.get("tile_size", 224) - preprocessing_dict.get("stride", 224)
+        prep_parts.append(f"ov{overlap}")
+    if preprocessing_dict.get("mask_only_mode", False):
+        prep_parts.append("maskonly")
+    
+    if prep_parts:
+        parts.append("_".join(prep_parts))
+    
+    # Training info
+    train_parts = []
+    if hyperparams_dict.get("enable_augmentation", False):
+        train_parts.append("aug")
+    if hyperparams_dict.get("label_smoothing", 0) > 0:
+        train_parts.append(f"ls{int(hyperparams_dict['label_smoothing'] * 100)}")
+    if hyperparams_dict.get("use_class_weights", False):
+        train_parts.append("cw")
+    
+    lr = hyperparams_dict.get("lr", 1e-4)
+    if lr != 1e-4:
+        # Format: 1e-3 -> lr3, 1e-4 -> lr4
+        train_parts.append(f"lr{abs(int(str(lr).split('e-')[1]))}")
+    
+    accum = hyperparams_dict.get("accumulation_steps", 1)
+    if accum > 1:
+        train_parts.append(f"acc{accum}")
+    
+    if train_parts:
+        parts.append("_".join(train_parts))
+    
+    # Model info
+    model_parts = []
+    if model_params_dict.get("freeze_backbone", False):
+        model_parts.append("frozen")
+    
+    attn_dim = model_params_dict.get("attention_hidden_dim", 256)
+    if attn_dim != 256:
+        model_parts.append(f"attn{attn_dim}")
+    
+    dropout = model_params_dict.get("dropout", 0.2)
+    if dropout != 0.2:
+        model_parts.append(f"dr{int(dropout * 10)}")
+    
+    if model_parts:
+        parts.append("_".join(model_parts))
+    
+    return "_".join(parts)
+
 
 def log_metrics_to_tensorboard(
     writer, epoch, train_loss, train_f1, val_loss, val_f1, model

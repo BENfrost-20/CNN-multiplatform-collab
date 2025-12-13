@@ -496,24 +496,15 @@ def _create_grid_panel(
 def preprocess_images(
     input_dir: str,
     output_dir: str,
-    labels_csv: str,
+    labels_csv: str = None,
+    preprocessing_params: dict = None,
     classification_json: str = None,
     exclude_list_json: str = None,
-    tile_size: int = 224,
-    stride: int = None,
     exclude_shreks: bool = True,
     exclude_blobs: bool = False,
-    remove_bg: bool = True,
-    mask_only_mode: bool = False,
-    blur_ksize: int = 5,
-    remove_specs: bool = True,
-    tissue_threshold: float = 0.025,
-    use_roi_masks: bool = False,
-    roi_threshold: float = 0.01,
-    mean: list = None,
-    std: list = None,
     save_visualizations: bool = False,
     viz_dir: str = None,
+    is_test_set: bool = False,
     verbose: bool = False
 ):
     """
@@ -521,8 +512,8 @@ def preprocess_images(
     Run this once before training to prepare all tiles.
 
     This function:
-    1. Loads the labels CSV to get list of images
-    2. Optionally filters out shreks/blobs based on classification JSON
+    1. Loads the labels CSV to get list of images (or scans input_dir if is_test_set=True)
+    2. Optionally filters out shreks/blobs based on classification JSON (train only)
     3. Optionally filters out manually excluded samples from exclude_list_json
     4. For each image:
        - Crops black borders
@@ -534,34 +525,52 @@ def preprocess_images(
        - Filters out background-only tiles (keeps only tiles with sufficient tissue)
        - Normalizes tiles
        - Saves as .pt file (torch tensor)
-    5. Copies the labels CSV to output directory
+    5. Copies/creates the labels CSV to output directory
 
     Args:
         input_dir: Directory containing raw images
         output_dir: Directory where preprocessed tiles will be saved
-        labels_csv: Path to labels CSV file
-        classification_json: Path to JSON with shrek/blob classification
-        exclude_list_json: Path to JSON with manually excluded sample IDs (e.g., "exclude_samples.json")
-        tile_size: Tile size (default 224)
-        stride: Stride for tile extraction (default: tile_size, i.e., no overlap)
-        exclude_shreks: Whether to exclude shrek images
-        exclude_blobs: Whether to exclude blob images
-        remove_bg: Whether to remove background (default True, ignored if mask_only_mode=True)
-        mask_only_mode: If True, skip background removal and apply ROI mask pixel-by-pixel (sets non-ROI to white)
-        blur_ksize: Kernel size for Gaussian blur in background removal (default 5, must be odd)
-        remove_specs: Whether to remove small isolated specs/noise (default True)
-        tissue_threshold: Minimum fraction of non-background pixels to keep tile (default 0.05 = 5%)
-        use_roi_masks: Whether to use ROI masks to filter tiles (default False)
-        roi_threshold: Minimum fraction of ROI pixels in tile to keep it (default 0.01 = 1%)
-        mean: RGB means for normalization (default ImageNet)
-        std: RGB stds for normalization (default ImageNet)
+        labels_csv: Path to labels CSV file (required for train, optional for test)
+        preprocessing_params: Dictionary with preprocessing parameters:
+            - tile_size: Tile size (default 224)
+            - stride: Stride for tile extraction (default: tile_size, i.e., no overlap)
+            - blur_ksize: Kernel size for Gaussian blur (default 5, must be odd)
+            - remove_specs: Whether to remove small isolated specs/noise (default True)
+            - mask_only_mode: If True, skip background removal and apply ROI mask (default False)
+            - tissue_threshold: Min fraction of non-background pixels to keep tile (default 0.025)
+            - use_roi_masks: Whether to use ROI masks to filter tiles (default False)
+            - roi_threshold: Min fraction of ROI pixels in tile to keep it (default 0.01)
+            - mean: RGB means for normalization (default ImageNet)
+            - std: RGB stds for normalization (default ImageNet)
+        classification_json: Path to JSON with shrek/blob classification (train only)
+        exclude_list_json: Path to JSON with manually excluded sample IDs
+        exclude_shreks: Whether to exclude shrek images (train only)
+        exclude_blobs: Whether to exclude blob images (train only)
         save_visualizations: Whether to save visualization images (default False)
         viz_dir: Directory to save visualizations (default: output_dir/../preprocessing_viz)
+        is_test_set: If True, creates dummy labels CSV and skips filtering (default False)
+        verbose: Print detailed progress information
 
     Returns:
         Dictionary with preprocessing statistics
     """
     os.makedirs(output_dir, exist_ok=True)
+
+    # Extract preprocessing parameters with defaults
+    if preprocessing_params is None:
+        preprocessing_params = {}
+    
+    tile_size = preprocessing_params.get('tile_size', 224)
+    stride = preprocessing_params.get('stride', tile_size)
+    blur_ksize = preprocessing_params.get('blur_ksize', 5)
+    remove_specs = preprocessing_params.get('remove_specs', True)
+    mask_only_mode = preprocessing_params.get('mask_only_mode', False)
+    tissue_threshold = preprocessing_params.get('tissue_threshold', 0.025)
+    use_roi_masks = preprocessing_params.get('use_roi_masks', False)
+    roi_threshold = preprocessing_params.get('roi_threshold', 0.01)
+    mean = preprocessing_params.get('mean', [0.485, 0.456, 0.406])
+    std = preprocessing_params.get('std', [0.229, 0.224, 0.225])
+    remove_bg = not mask_only_mode  # Infer from mask_only_mode
 
     # Setup visualization directory
     if save_visualizations:
@@ -576,45 +585,60 @@ def preprocess_images(
         # Collect preprocessed images for grid panels
         preprocessed_images_collection = []
 
-    # Set defaults
-    if stride is None:
-        stride = tile_size
+    # Get files to process
+    if is_test_set:
+        # For test set, scan directory directly - no CSV needed
+        print(f"Test set mode: scanning {input_dir} for images...")
+        files_to_process = sorted([
+            f for f in os.listdir(input_dir)
+            if f.lower().endswith(('.png', '.jpg', '.jpeg'))
+            and not f.lower().startswith('mask')
+        ])
+        print(f"Found {len(files_to_process)} test images")
+        labels_df = None  # No labels for test set
+    else:
+        # For train set, load existing labels
+        if labels_csv is None:
+            raise ValueError("labels_csv is required when is_test_set=False")
+        labels_df = pd.read_csv(labels_csv)
+        files_to_process = labels_df['sample_index'].tolist()
+        print(f"Loaded {len(labels_df)} training samples from {labels_csv}")
 
-    # Load labels
-    labels_df = pd.read_csv(labels_csv)
-
-    # Filter out problematic images
+    # Filter out problematic images (only for training set)
     exclude_set = set()
 
-    # Add shreks/blobs from classification JSON
-    if classification_json and os.path.exists(classification_json):
-        with open(classification_json, "r") as f:
-            classification = json.load(f)
-        if exclude_shreks:
-            exclude_set.update(classification.get("shreks", []))
-        if exclude_blobs:
-            exclude_set.update(classification.get("blobs", []))
-        print(f"Excluding {len(exclude_set)} images from classification (shreks/blobs)")
+    if not is_test_set:
+        # Add shreks/blobs from classification JSON
+        if classification_json and os.path.exists(classification_json):
+            with open(classification_json, "r") as f:
+                classification = json.load(f)
+            if exclude_shreks:
+                exclude_set.update(classification.get("shreks", []))
+            if exclude_blobs:
+                exclude_set.update(classification.get("blobs", []))
+            print(f"Excluding {len(exclude_set)} images from classification (shreks/blobs)")
 
-    # Add manually excluded samples
-    if exclude_list_json and os.path.exists(exclude_list_json):
-        with open(exclude_list_json, "r") as f:
-            exclude_data = json.load(f)
-        manual_exclude = set(exclude_data.get("excluded_samples", []))
-        exclude_set.update(manual_exclude)
-        print(
-            f"Excluding {len(manual_exclude)} manually flagged samples from {exclude_list_json}"
-        )
-        if len(manual_exclude) > 0:
-            print(f"Manual exclusion examples: {list(manual_exclude)[:5]}")
-    elif exclude_list_json:
-        print(
-            f"Warning: exclude_list_json specified but file not found: {exclude_list_json}"
-        )
+        # Add manually excluded samples
+        if exclude_list_json and os.path.exists(exclude_list_json):
+            with open(exclude_list_json, "r") as f:
+                exclude_data = json.load(f)
+            manual_exclude = set(exclude_data.get("excluded_samples", []))
+            exclude_set.update(manual_exclude)
+            print(
+                f"Excluding {len(manual_exclude)} manually flagged samples from {exclude_list_json}"
+            )
+            if len(manual_exclude) > 0:
+                print(f"Manual exclusion examples: {list(manual_exclude)[:5]}")
+        elif exclude_list_json:
+            print(
+                f"Warning: exclude_list_json specified but file not found: {exclude_list_json}"
+            )
 
-    print(f"Total samples to exclude: {len(exclude_set)}")
-    if len(exclude_set) > 0:
-        print(f"Exclusion set examples: {list(exclude_set)[:5]}")
+        print(f"Total samples to exclude: {len(exclude_set)}")
+        if len(exclude_set) > 0:
+            print(f"Exclusion set examples: {list(exclude_set)[:5]}")
+    else:
+        print("Test set mode: skipping exclusion filtering")
 
     mean = np.array(mean, dtype=np.float32)
     std = np.array(std, dtype=np.float32)
@@ -646,8 +670,7 @@ def preprocess_images(
             )
         print(f"Normalization: mean={mean.tolist()}, std={std.tolist()}")
 
-    for _, row in tqdm(labels_df.iterrows(), total=len(labels_df), desc="Processing"):
-        filename = row["sample_index"]
+    for filename in tqdm(files_to_process, desc="Processing"):
         stats["total_files"] += 1
 
         if filename in exclude_set:
@@ -872,21 +895,41 @@ def preprocess_images(
                 print(f"\nError processing {filename}: {e}")
             stats["failed"] += 1
 
-    # Copy labels CSV to output directory (only for processed images)
+    # Copy/create labels CSV to output directory (only for processed images)
     if stats["processed"] > 0:
-        # Filter labels to only include processed images
-        processed_files = {
-            os.path.splitext(f)[0]
-            + os.path.splitext(labels_df.iloc[0]["sample_index"])[1]
-            for f in os.listdir(output_dir)
-            if f.endswith(".pt")
-        }
-        filtered_df = labels_df[labels_df["sample_index"].isin(processed_files)]
-        output_labels_path = os.path.join(
-            os.path.dirname(output_dir), "train_labels_clean.csv"
-        )
-        filtered_df.to_csv(output_labels_path, index=False)
-        print(f"\nSaved filtered labels to: {output_labels_path}")
+        if is_test_set:
+            # For test set, create labels CSV with 'Unknown' labels
+            processed_files = sorted([
+                f for f in os.listdir(output_dir)
+                if f.endswith(".pt")
+            ])
+            # Convert .pt back to original extension
+            original_files = [
+                os.path.splitext(f)[0] + '.png'  # Assuming .png, adjust if needed
+                for f in processed_files
+            ]
+            output_df = pd.DataFrame({
+                'sample_index': original_files,
+                'label': ['Unknown'] * len(original_files)
+            })
+            output_labels_path = os.path.join(
+                os.path.dirname(output_dir), "test_labels_clean.csv"
+            )
+            output_df.to_csv(output_labels_path, index=False)
+            print(f"\nCreated test labels file: {output_labels_path}")
+        else:
+            # For train set, filter labels to only include processed images
+            processed_files = {
+                os.path.splitext(f)[0] + os.path.splitext(labels_df.iloc[0]["sample_index"])[1]
+                for f in os.listdir(output_dir)
+                if f.endswith(".pt")
+            }
+            filtered_df = labels_df[labels_df["sample_index"].isin(processed_files)]
+            output_labels_path = os.path.join(
+                os.path.dirname(output_dir), "train_labels_clean.csv"
+            )
+            filtered_df.to_csv(output_labels_path, index=False)
+            print(f"\nSaved filtered labels to: {output_labels_path}")
 
     print("\n=== Preprocessing Complete ===")
     print(f"Total files: {stats['total_files']}")
@@ -1376,7 +1419,7 @@ def prepare_tiled_dataloaders(
     Returns:
         train_loader, val_loader, dataset_info
     """
-    # Default labels_csv path
+    # Default labels_csv pathew
     if labels_csv is None:
         labels_csv = os.path.join(os.path.dirname(data_dir), "train_labels_clean.csv")
 
