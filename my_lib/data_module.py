@@ -493,6 +493,204 @@ def _create_grid_panel(
     return canvas
 
 
+def _create_chimera_samples(
+    output_dir: str,
+    labels_df: pd.DataFrame,
+    exclude_set: set,
+    chimera_config: dict = None,
+    verbose: bool = False
+) -> list:
+    """
+    Create chimera samples by combining tiles from different classes.
+    
+    A chimera sample is constructed by gluing together tiles from different classes.
+    The label is a fractional representation [0.5, 0.5, 0, 0] indicating the proportion
+    of tiles from each class.
+    
+    Args:
+        output_dir: Directory where preprocessed .pt files are stored
+        labels_df: DataFrame with sample_index and label columns
+        exclude_set: Set of excluded sample filenames
+        chimera_config: Configuration dictionary with:
+            - num_chimeras: Number of chimera samples (default 10)
+            - num_classes_to_mix: How many classes to mix (2 or 3, default 2)
+            - fractions: List of fraction distributions, e.g., [[0.5, 0.5], [0.7, 0.3]]
+            - min_tiles_per_class: Minimum tiles from each class (default 10)
+            - target_classes: Preferential class names to mix (default: None = all)
+        verbose: Print detailed information
+    
+    Returns:
+        List of dictionaries with 'sample_index' and 'label' keys for chimera samples
+    """
+    # Extract config with defaults
+    if chimera_config is None:
+        chimera_config = {}
+    
+    num_chimeras = chimera_config.get('num_chimeras', 10)
+    num_classes_to_mix = chimera_config.get('num_classes_to_mix', 2)
+    fractions = chimera_config.get('fractions', None)
+    min_tiles_per_class = chimera_config.get('min_tiles_per_class', 10)
+    target_classes = chimera_config.get('target_classes', None)
+    
+    # Validate num_classes_to_mix
+    if num_classes_to_mix not in [2, 3]:
+        print(f"Warning: num_classes_to_mix must be 2 or 3, got {num_classes_to_mix}. Using 2.")
+        num_classes_to_mix = 2
+    
+    # Build default fractions if not provided
+    if fractions is None:
+        if num_classes_to_mix == 2:
+            fractions = [[0.5, 0.5], [0.6, 0.4], [0.7, 0.3]]
+        else:  # 3 classes
+            fractions = [[0.33, 0.33, 0.34], [0.5, 0.3, 0.2]]
+    
+    # Get unique classes
+    unique_classes = sorted(labels_df['label'].unique())
+    num_total_classes = len(unique_classes)
+    
+    if verbose:
+        print(f"Creating {num_chimeras} chimera samples")
+        print(f"Mixing {num_classes_to_mix} classes per chimera")
+        print(f"Available classes: {unique_classes}")
+        print(f"Fraction distributions: {fractions}")
+    
+    # Group samples by class (excluding the excluded ones)
+    class_to_samples = {cls: [] for cls in unique_classes}
+    for _, row in labels_df.iterrows():
+        filename = row['sample_index']
+        if filename not in exclude_set:
+            base_name = os.path.splitext(filename)[0]
+            pt_path = os.path.join(output_dir, f"{base_name}.pt")
+            if os.path.exists(pt_path):
+                class_to_samples[row['label']].append(pt_path)
+    
+    # Filter out classes with no samples
+    class_to_samples = {k: v for k, v in class_to_samples.items() if len(v) > 0}
+    
+    if verbose:
+        for cls, samples in class_to_samples.items():
+            print(f"  {cls}: {len(samples)} samples")
+    
+    chimera_labels = []
+    
+    for chimera_idx in range(num_chimeras):
+        # Select classes to mix
+        if target_classes and all(tc in class_to_samples for tc in target_classes):
+            # Use target classes if specified and available
+            available_targets = [tc for tc in target_classes if tc in class_to_samples]
+            selected_classes = random.sample(available_targets, min(num_classes_to_mix, len(available_targets)))
+            if len(selected_classes) < num_classes_to_mix:
+                # Fill remaining with random classes
+                remaining = [c for c in class_to_samples.keys() if c not in selected_classes]
+                selected_classes.extend(random.sample(remaining, num_classes_to_mix - len(selected_classes)))
+        else:
+            # Random selection
+            selected_classes = random.sample(list(class_to_samples.keys()), num_classes_to_mix)
+        
+        # Select a fraction distribution
+        fraction_dist = random.choice(fractions)
+        
+        # Ensure fraction distribution matches number of classes
+        if len(fraction_dist) != num_classes_to_mix:
+            # Use uniform distribution
+            fraction_dist = [1.0 / num_classes_to_mix] * num_classes_to_mix
+        
+        # Normalize fractions to ensure they sum to 1.0
+        total_fraction = sum(fraction_dist)
+        fraction_dist = [f / total_fraction for f in fraction_dist]
+        
+        # Load tiles from selected classes
+        class_tiles = {}
+        for cls in selected_classes:
+            # Randomly select a sample from this class
+            sample_path = random.choice(class_to_samples[cls])
+            data = torch.load(sample_path, weights_only=False)
+            
+            if isinstance(data, dict):
+                tiles = data['tiles']
+            else:
+                tiles = data
+            
+            class_tiles[cls] = tiles
+        
+        # Calculate total number of tiles needed
+        # Find minimum number of available tiles across classes
+        min_available_tiles = min(len(tiles) for tiles in class_tiles.values())
+        
+        # Set a reasonable total number of tiles for the chimera
+        # Use the average number of tiles from source samples, but cap it
+        avg_tiles = int(np.mean([len(tiles) for tiles in class_tiles.values()]))
+        total_tiles = min(avg_tiles, min_available_tiles * num_classes_to_mix)
+        total_tiles = max(total_tiles, min_tiles_per_class * num_classes_to_mix)
+        
+        if verbose:
+            print(f"\nChimera {chimera_idx}: classes={selected_classes}, fractions={fraction_dist}, total_tiles={total_tiles}")
+        
+        # Sample tiles from each class according to fractions
+        chimera_tiles = []
+        chimera_roi_densities = []
+        
+        for cls, fraction in zip(selected_classes, fraction_dist):
+            tiles = class_tiles[cls]
+            num_tiles_from_class = int(total_tiles * fraction)
+            
+            # Ensure we don't exceed available tiles
+            num_tiles_from_class = min(num_tiles_from_class, len(tiles))
+            
+            # Randomly sample tiles
+            indices = random.sample(range(len(tiles)), num_tiles_from_class)
+            sampled_tiles = tiles[indices]
+            
+            chimera_tiles.append(sampled_tiles)
+            chimera_roi_densities.extend([0.0] * num_tiles_from_class)  # Default ROI density
+            
+            if verbose:
+                print(f"  {cls}: sampled {num_tiles_from_class} tiles (fraction={fraction:.2f})")
+        
+        # Concatenate all tiles
+        chimera_tiles_tensor = torch.cat(chimera_tiles, dim=0)
+        
+        # Shuffle the tiles to mix them
+        shuffle_indices = torch.randperm(chimera_tiles_tensor.shape[0])
+        chimera_tiles_tensor = chimera_tiles_tensor[shuffle_indices]
+        chimera_roi_densities = [chimera_roi_densities[i] for i in shuffle_indices.tolist()]
+        
+        # Create label as fraction vector
+        label_vector = [0.0] * num_total_classes
+        for cls, fraction in zip(selected_classes, fraction_dist):
+            cls_idx = unique_classes.index(cls)
+            label_vector[cls_idx] = fraction
+        
+        # Format label as string (JSON-like)
+        label_str = json.dumps(label_vector)
+        
+        # Save chimera sample
+        chimera_filename = f"chimera_{chimera_idx:04d}.pt"
+        chimera_path = os.path.join(output_dir, chimera_filename)
+        
+        chimera_data = {
+            'tiles': chimera_tiles_tensor,
+            'roi_densities': chimera_roi_densities,
+            'roi_mask': None,  # No ROI mask for chimeras
+            'orig_h': 0,  # Placeholder
+            'orig_w': 0,  # Placeholder
+        }
+        
+        torch.save(chimera_data, chimera_path)
+        
+        # Add to labels list
+        chimera_labels.append({
+            'sample_index': chimera_filename.replace('.pt', '.png'),  # Use .png extension for consistency
+            'label': label_str
+        })
+        
+        if verbose:
+            print(f"  Saved {chimera_filename} with {len(chimera_tiles_tensor)} tiles")
+            print(f"  Label vector: {label_vector}")
+    
+    return chimera_labels
+
+
 def preprocess_images(
     input_dir: str,
     output_dir: str,
@@ -505,7 +703,9 @@ def preprocess_images(
     save_visualizations: bool = False,
     viz_dir: str = None,
     is_test_set: bool = False,
-    verbose: bool = False
+    verbose: bool = False,
+    create_chimeras: bool = False,
+    chimera_config: dict = None
 ):
     """
     Preprocess all images: crop, remove background, extract tiles, normalize, save as .pt files.
@@ -550,6 +750,13 @@ def preprocess_images(
         viz_dir: Directory to save visualizations (default: output_dir/../preprocessing_viz)
         is_test_set: If True, creates dummy labels CSV and skips filtering (default False)
         verbose: Print detailed progress information
+        create_chimeras: Whether to create chimera samples (default False)
+        chimera_config: Dictionary with chimera creation parameters:
+            - num_chimeras: Number of chimera samples to create (default 10)
+            - num_classes_to_mix: Number of classes to mix per chimera (2 or 3, default 2)
+            - fractions: List of fraction distributions, e.g., [[0.5, 0.5], [0.7, 0.3]] (default uniform)
+            - min_tiles_per_class: Minimum tiles to sample from each class (default 10)
+            - target_classes: List of class names to preferentially mix (default: all classes)
 
     Returns:
         Dictionary with preprocessing statistics
@@ -895,6 +1102,19 @@ def preprocess_images(
                 print(f"\nError processing {filename}: {e}")
             stats["failed"] += 1
 
+    # Create chimera samples if requested (only for training set)
+    chimera_labels = []
+    if create_chimeras and not is_test_set and stats["processed"] > 0:
+        print("\n=== Creating Chimera Samples ===")
+        chimera_labels = _create_chimera_samples(
+            output_dir=output_dir,
+            labels_df=labels_df,
+            exclude_set=exclude_set,
+            chimera_config=chimera_config,
+            verbose=verbose
+        )
+        print(f"Created {len(chimera_labels)} chimera samples")
+
     # Copy/create labels CSV to output directory (only for processed images)
     if stats["processed"] > 0:
         if is_test_set:
@@ -925,6 +1145,13 @@ def preprocess_images(
                 if f.endswith(".pt")
             }
             filtered_df = labels_df[labels_df["sample_index"].isin(processed_files)]
+            
+            # Add chimera samples to the labels
+            if len(chimera_labels) > 0:
+                chimera_df = pd.DataFrame(chimera_labels)
+                filtered_df = pd.concat([filtered_df, chimera_df], ignore_index=True)
+                print(f"Added {len(chimera_labels)} chimera samples to labels")
+            
             output_labels_path = os.path.join(
                 os.path.dirname(output_dir), "train_labels_clean.csv"
             )
@@ -1014,7 +1241,9 @@ class TiledImageDataset(Dataset):
         labels_df = pd.read_csv(labels_csv)
 
         # Create label encoding
-        unique_labels = sorted(labels_df["label"].unique())
+        # Filter out chimera labels (those that start with '[')
+        regular_labels = labels_df[~labels_df["label"].astype(str).str.startswith('[')]["label"]
+        unique_labels = sorted(regular_labels.unique())
         self.label_to_idx = {label: idx for idx, label in enumerate(unique_labels)}
         self.idx_to_label = {idx: label for label, idx in self.label_to_idx.items()}
         self.num_classes = len(unique_labels)
@@ -1039,11 +1268,21 @@ class TiledImageDataset(Dataset):
 
         for _, row in labels_df.iterrows():
             filename = row["sample_index"]
+            label_str = str(row["label"])
+            
             # Convert to .pt filename
             base_name = os.path.splitext(filename)[0]
             pt_path = os.path.join(data_dir, f"{base_name}.pt")
             if os.path.exists(pt_path):
-                label_idx = self.label_to_idx[row["label"]]
+                # Check if this is a chimera sample (label is a JSON array)
+                if label_str.startswith('['):
+                    # Parse JSON array to tensor
+                    label_vector = json.loads(label_str)
+                    label_idx = torch.tensor(label_vector, dtype=torch.float32)
+                else:
+                    # Regular label - convert to index
+                    label_idx = self.label_to_idx[label_str]
+                
                 self.samples.append((pt_path, label_idx))
 
         # Preload all data into memory if requested
