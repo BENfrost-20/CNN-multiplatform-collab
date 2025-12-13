@@ -20,6 +20,18 @@ from my_lib.data_module import prepare_tiled_dataloaders
 from my_lib.model import ResNet50ABMIL
 from my_lib.utils import log_metrics_to_tensorboard
 
+# Import chimera loss function
+try:
+    import sys
+    import os
+    # Add parent directory to path to import chimera_loss_functions
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from chimera_loss_functions import ChimeraCrossEntropyLoss
+    CHIMERA_LOSS_AVAILABLE = True
+except ImportError:
+    CHIMERA_LOSS_AVAILABLE = False
+    ChimeraCrossEntropyLoss = None
+
 
 def setup_logger(experiment_name: str, log_dir: str = "logs"):
     """Setup logger with both file and console handlers."""
@@ -420,6 +432,7 @@ def run_experiment(
             - seed (int): Random seed (default: 42)
             - verbose (int): Print frequency, 1 = every epoch (default: 1)
             - accumulation_steps (int): Gradient accumulation steps for simulating larger batches (default: 1)
+            - use_chimera_loss (bool): Use chimera-aware loss function for fractional labels (default: False)
 
         model_params_dict: Dictionary containing ResNet50ABMIL constructor parameters:
             - num_classes (int): Number of output classes (default: 4)
@@ -484,6 +497,7 @@ def run_experiment(
     verbose = hyperparams["verbose"]
     accumulation_steps = hyperparams["accumulation_steps"]
     use_class_weights = hyperparams.get("use_class_weights", False)
+    use_chimera_loss = hyperparams.get("use_chimera_loss", False)
 
     # Set seeds for reproducibility
     torch.manual_seed(seed)
@@ -577,21 +591,45 @@ def run_experiment(
     logger.info("LOSS CRITERION")
     logger.info("=" * 60)
     
-    # Setup loss criterion with optional class weights
+    # Setup loss criterion with optional class weights and chimera support
     class_weights_tensor = None
-    if use_class_weights and "class_weights" in dataset_info:
-        class_weights_tensor = dataset_info["class_weights"].to(device)
-        criterion = torch.nn.CrossEntropyLoss(
-            weight=class_weights_tensor,
-            label_smoothing=label_smoothing
-        )
-        logger.info("Using weighted CrossEntropyLoss")
-        logger.info(f"Class weights: {class_weights_tensor.cpu().numpy()}")
-        logger.info(f"Label smoothing: {label_smoothing}")
-    else:
-        criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
-        logger.info("Using standard CrossEntropyLoss (no class weights)")
-        logger.info(f"Label smoothing: {label_smoothing}")
+    
+    if use_chimera_loss:
+        # Use chimera-aware loss function (handles both regular and fractional labels)
+        if not CHIMERA_LOSS_AVAILABLE:
+            logger.warning("ChimeraCrossEntropyLoss not available - falling back to standard loss")
+            logger.warning("Make sure chimera_loss_functions.py is in the project root")
+            use_chimera_loss = False
+        else:
+            if use_class_weights and "class_weights" in dataset_info:
+                class_weights_tensor = dataset_info["class_weights"].to(device)
+                criterion = ChimeraCrossEntropyLoss(
+                    weight=class_weights_tensor,
+                    reduction='mean'
+                )
+                logger.info("Using ChimeraCrossEntropyLoss (with class weights)")
+                logger.info(f"Class weights: {class_weights_tensor.cpu().numpy()}")
+                logger.info("Note: Label smoothing not supported with chimera loss")
+            else:
+                criterion = ChimeraCrossEntropyLoss(reduction='mean')
+                logger.info("Using ChimeraCrossEntropyLoss (no class weights)")
+            logger.info("✓ Chimera loss enabled - supports fractional labels")
+    
+    if not use_chimera_loss:
+        # Use standard loss function
+        if use_class_weights and "class_weights" in dataset_info:
+            class_weights_tensor = dataset_info["class_weights"].to(device)
+            criterion = torch.nn.CrossEntropyLoss(
+                weight=class_weights_tensor,
+                label_smoothing=label_smoothing
+            )
+            logger.info("Using weighted CrossEntropyLoss")
+            logger.info(f"Class weights: {class_weights_tensor.cpu().numpy()}")
+            logger.info(f"Label smoothing: {label_smoothing}")
+        else:
+            criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+            logger.info("Using standard CrossEntropyLoss (no class weights)")
+            logger.info(f"Label smoothing: {label_smoothing}")
 
     # Only optimize trainable parameters (attention + classifier)
     trainable_params_list = [p for p in model.parameters() if p.requires_grad]
